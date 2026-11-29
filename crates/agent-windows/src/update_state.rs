@@ -27,6 +27,8 @@ const PAUSE_AFTER_FAILURES: u32 = 3;
 const PAUSE_AFTER_REBOOT_ROLLBACKS: u32 = 2;
 /// While paused: one attempt per 24 h. Retries never stop permanently (H1').
 const PAUSED_RETRY_MS: u64 = 24 * 3_600_000;
+/// Wait after a transient download / signature-check failure before the same release is tried again.
+const TRANSIENT_RETRY_MS: u64 = 4 * 3_600_000;
 /// Idempotent counting window (P1): ids of attempts whose outcome has been counted.
 const COUNTED_ATTEMPTS: usize = 8;
 /// PostBootVerify: distinct registrations reporting a non-target version before Anomaly (P1/R2).
@@ -195,6 +197,11 @@ pub struct UpdateState {
     /// it belongs to; a directive reads only its own attempt's entry here.
     #[serde(default)]
     pub attempt_outcomes: VecDeque<AttemptOutcome>,
+    /// The automatic path's wait after a transient pre-attempt failure (download / transient signature check):
+    /// `(release sha, until_ms)`. Kept apart from `next_attempt_ms` so an operator reinstall directive is never
+    /// refused by it (1.3.45 review SEC-301) and the failure counters are untouched (SEC-303).
+    #[serde(default)]
+    pub transient_until: Option<(String, u64)>,
 }
 
 /// One attempt's recorded outcome (docs/65).
@@ -225,6 +232,7 @@ impl Default for UpdateState {
             anomaly: None,
             last_outcome: None,
             attempt_outcomes: VecDeque::new(),
+            transient_until: None,
         }
     }
 }
@@ -393,6 +401,25 @@ impl UpdateState {
             self.next_attempt_ms = 0;
         }
         stale
+    }
+
+    /// A transient failure before the attempt started (download, or a transient signature check) waits
+    /// `TRANSIENT_RETRY_MS` before the same release is tried again. Without it a canary machine, which now
+    /// checks hourly, re-downloaded the whole MSI every hour while the fault lasted (1.3.44 review SEC-201).
+    /// The wait is recorded against `msi_sha256` alone: any other release starts at once, the failure counters,
+    /// pause and `next_attempt_ms` are untouched, and only the automatic path consults it (`transient_wait`), so
+    /// an operator reinstall directive still retries on the next run (1.3.45 review SEC-301).
+    pub fn defer_transient(&mut self, msi_sha256: &str, now_ms: u64) {
+        self.transient_until = Some((msi_sha256.to_owned(), now_ms.saturating_add(TRANSIENT_RETRY_MS)));
+    }
+
+    /// Whether the automatic path should still wait before re-trying `msi_sha256` after a transient failure.
+    /// A deadline more than `TRANSIENT_RETRY_MS` ahead means the clock moved back since it was set: treated
+    /// as due rather than holding the release until the clock catches up (SEC-302).
+    pub fn transient_wait(&self, msi_sha256: &str, now_ms: u64) -> bool {
+        self.transient_until.as_ref().is_some_and(|(sha, until)| {
+            sha == msi_sha256 && now_ms < *until && *until <= now_ms.saturating_add(TRANSIENT_RETRY_MS)
+        })
     }
 
     /// Whether the next attempt may start now for `msi_sha256`, and if not, why.
@@ -696,6 +723,32 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1.3.44 review SEC-201: a transient pre-attempt failure holds the same release off for
+    /// TRANSIENT_RETRY_MS; a different release starts at once.
+    #[test]
+    fn a_transient_failure_defers_the_same_release_but_not_a_new_one() {
+        let mut s = UpdateState::default();
+        let now = 1_000_000_000;
+        assert!(!s.accept_offer("aaa"));
+        assert!(!s.transient_wait("aaa", now));
+        s.defer_transient("aaa", now);
+        assert!(s.transient_wait("aaa", now + 3_600_000), "not re-downloaded an hour later");
+        assert!(!s.transient_wait("aaa", now + TRANSIENT_RETRY_MS));
+        // A different release starts at once.
+        assert!(!s.transient_wait("bbb", now));
+        // SEC-301/303: the wait never touches what a reinstall directive or the counters consult.
+        assert!(s.may_start("aaa", now + 1).is_ok(), "a directive retries on its next run");
+        assert_eq!((s.next_attempt_ms, s.counted_release.as_deref(), s.consecutive_failures), (0, None, 0));
+        // SEC-302: a clock moved back after the wait was set does not hold the release for longer.
+        s.defer_transient("aaa", now + 10 * TRANSIENT_RETRY_MS);
+        assert!(!s.transient_wait("aaa", now));
+        // Rollback/forward compatibility: a document without the field parses with no wait.
+        let mut v = serde_json::to_value(UpdateState::default()).unwrap();
+        v.as_object_mut().unwrap().remove("transient_until");
+        let old: UpdateState = serde_json::from_value(v).unwrap();
+        assert!(old.transient_until.is_none());
+    }
 
     fn attempt(id: &str, sha: &str) -> Attempt {
         Attempt {

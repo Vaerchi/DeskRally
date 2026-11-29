@@ -194,7 +194,7 @@ fn offer_and_launch(
 ) -> Result<(), String> {
     let root = anchor.dir();
     // docs/65: a signed `reinstall` directive asks for ONE ordinary attempt at the current signed ring release, same version
-    // allowed. It bypasses only the opt-in (`enabled`) and the daily pacing; every safety check below still applies, and a refusal
+    // allowed. It bypasses only the opt-in (`enabled`) and the ring's feed-check pacing; every safety check below still applies, and a refusal
     // is written back to the marker so the directive reports it instead of hanging.
     // E2: a Requested marker whose directive ALREADY has an attempt (in flight or finished) in the update state is reconciled, never
     // offered a second attempt. The association lives in the update state (written with Prelaunch); the marker is only a pointer.
@@ -224,13 +224,13 @@ fn offer_and_launch(
         return Ok(());
     }
     if marker.is_none() {
-        if let Some(due_in_ms) = paced_for(state.last_check_ms, now) {
+        if let Some(due_in_ms) = paced_for(state.last_check_ms, now, check_interval_ms(&policy.ring)) {
             // Said out loud: a silent paced return looked like a stuck worker on the operator's Desktop (11-06,
             // canary 1.3.21 published 2 h after the last check, so nothing happened for ~22 h).
             tracing::info!(
                 last_check_ms = state.last_check_ms,
                 next_check_in_min = due_in_ms / 60_000,
-                "update: checked within the last 24 h; next feed check is due later"
+                "update: checked recently; next feed check is due later"
             );
             return Ok(());
         }
@@ -279,6 +279,13 @@ fn offer_and_launch(
     if state.accept_offer(&release.msi_sha256) {
         files::save_state(root, state).map_err(|e| e.to_string())?;
     }
+    // Keep this check HERE, gated on `marker.is_none()`, and never inside `may_start`: `may_start` also guards the
+    // reinstall directive, and a refusal there turns the operator's repair into a reported failure (1.3.45 review
+    // SEC-301). It returns quietly without `refuse`, because there is no marker to update.
+    if marker.is_none() && state.transient_wait(&release.msi_sha256, now) {
+        tracing::info!(version = %release.version, "update: waiting after a transient failure before retrying this release");
+        return Ok(());
+    }
     if let Err(why) = state.may_start(&release.msi_sha256, now) {
         tracing::info!(why, version = %release.version, "update: offer not attempted");
         return refuse(&format!("the update chain will not start an attempt: {why}"));
@@ -293,7 +300,10 @@ fn offer_and_launch(
     {
         let mut download = staging.create_file(feed::PACKAGE_NAME).map_err(|e| e.to_string())?;
         if let Err(e) = feed::download(&release, &mut download) {
-            return Err(e.to_string()); // Transient: retried after the daily interval
+            // Transient: the automatic path retries this release after TRANSIENT_RETRY_MS (a newer one at once; a directive next run).
+            state.defer_transient(&release.msi_sha256, now);
+            if let Err(e) = files::save_state(root, state) { tracing::warn!(error = %e, "update: could not record the transient wait"); }
+            return Err(e.to_string());
         }
     }
     // Verify through a READ-ONLY handle that forbids writers: holding the download's write handle
@@ -318,6 +328,8 @@ fn offer_and_launch(
     });
     if let Err(e) = verified {
         if authenticode_error_is_transient(&e) {
+            state.defer_transient(&release.msi_sha256, now);
+            if let Err(e) = files::save_state(root, state) { tracing::warn!(error = %e, "update: could not record the transient wait"); }
             return Err(FeedError::Transient(e).to_string());
         }
         // Correctly hashed, signed-manifest bytes that are not what they claim: broken release.
@@ -465,32 +477,55 @@ fn start_runner(runner_path: &str, attempt_id: &str, lock: &std::fs::File) -> io
     result
 }
 
-/// The daily pacing: `Some(ms until the next check is due)` while the last check is less than
-/// `CHECK_INTERVAL_MS` ago, `None` when a check is due. A last check in the FUTURE (the clock went
-/// back) is never pacing: it must not suppress checks until the clock catches up.
-fn paced_for(last_check_ms: u64, now: u64) -> Option<u64> {
+/// How often a machine on `ring` checks the feed. Canary machines check hourly (the task's own cadence) so a
+/// canary release reaches them within the operator's 4 h soak (2026-11-28) instead of up to 24 h later; every
+/// other ring keeps the daily check.
+/// 45 min, not 60: the task fires about hourly but its start time drifts by minutes (observed 11-29: a run 58 min
+/// after the last check skipped with "next check in 2 min"), so an interval near the period stretches the cadence to
+/// 2 h. 45 min absorbs the drift while still checking at most once per run.
+const CANARY_CHECK_INTERVAL_MS: u64 = 45 * 60_000;
+fn check_interval_ms(ring: &str) -> u64 {
+    if ring == "canary" { CANARY_CHECK_INTERVAL_MS } else { CHECK_INTERVAL_MS }
+}
+
+/// The pacing: `Some(ms until the next check is due)` while the last check is less than `interval_ms`
+/// ago, `None` when a check is due. A last check in the FUTURE (the clock went back) is never pacing:
+/// it must not suppress checks until the clock catches up.
+fn paced_for(last_check_ms: u64, now: u64, interval_ms: u64) -> Option<u64> {
     if last_check_ms > now {
         return None;
     }
     let since = now - last_check_ms;
-    (since < CHECK_INTERVAL_MS).then(|| CHECK_INTERVAL_MS - since)
+    (since < interval_ms).then(|| interval_ms - since)
 }
 
 #[cfg(test)]
 mod tests {
     use super::authenticode_error_is_transient as transient;
-    use super::{paced_for, CHECK_INTERVAL_MS};
+    use super::{check_interval_ms, paced_for, CANARY_CHECK_INTERVAL_MS, CHECK_INTERVAL_MS};
 
     #[test]
     fn pacing_reports_the_time_until_the_next_check() {
         let last = 1_000_000_000;
-        assert_eq!(paced_for(last, last), Some(CHECK_INTERVAL_MS));
-        assert_eq!(paced_for(last, last + 3_600_000), Some(CHECK_INTERVAL_MS - 3_600_000));
-        assert_eq!(paced_for(last, last + CHECK_INTERVAL_MS - 1), Some(1));
-        assert_eq!(paced_for(last, last + CHECK_INTERVAL_MS), None, "due exactly at 24 h");
-        assert_eq!(paced_for(last, last + 2 * CHECK_INTERVAL_MS), None);
-        assert_eq!(paced_for(0, last), None, "never checked");
-        assert_eq!(paced_for(last + 5, last), None, "a last check in the future never paces");
+        let day = CHECK_INTERVAL_MS;
+        assert_eq!(paced_for(last, last, day), Some(day));
+        assert_eq!(paced_for(last, last + 3_600_000, day), Some(day - 3_600_000));
+        assert_eq!(paced_for(last, last + day - 1, day), Some(1));
+        assert_eq!(paced_for(last, last + day, day), None, "due exactly at 24 h");
+        assert_eq!(paced_for(last, last + 2 * day, day), None);
+        assert_eq!(paced_for(0, last, day), None, "never checked");
+        assert_eq!(paced_for(last + 5, last, day), None, "a last check in the future never paces");
+    }
+
+    #[test]
+    fn canary_checks_hourly_and_every_other_ring_daily() {
+        assert_eq!(check_interval_ms("canary"), CANARY_CHECK_INTERVAL_MS);
+        assert!(CANARY_CHECK_INTERVAL_MS < 3_600_000, "shorter than the hourly task, so no run is skipped");
+        assert_eq!(check_interval_ms("early"), CHECK_INTERVAL_MS);
+        assert_eq!(check_interval_ms("general"), CHECK_INTERVAL_MS);
+        let last = 1_000_000_000;
+        assert_eq!(paced_for(last, last + 3_600_000, check_interval_ms("canary")), None, "a canary machine checks after 1 h");
+        assert!(paced_for(last, last + 3_600_000, check_interval_ms("general")).is_some(), "a general machine waits 24 h");
     }
 
     #[test]

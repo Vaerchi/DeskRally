@@ -2990,7 +2990,8 @@ struct OwedSet {
 
 /// SEC-002: once an owed set has been announced (a first attempt was refused and logged), retry the OS at
 /// most this often instead of on every capture pass, so a permanently refusing OS is not hammered forever.
-/// The first attempt, before the announcement, is immediate; the drop rules are checked on every pass.
+/// The first attempt, before the announcement, is immediate, and so is the next attempt after a new member is
+/// merged into the set (1.3.44); the drop rules are checked on every pass.
 const OWED_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// First owed-release error line, then repeated at this period.
@@ -3059,6 +3060,10 @@ fn run_arb_fences_at(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator:
             // A newly owed member gets its first attempt at once, not after the set's backoff (1.3.43 review SEC-103).
             if added {
                 o.last_attempt = None;
+                // Named at once even when the set was already announced (1.3.44 review SEC-202).
+                if o.announced {
+                    tracing::warn!(members = ?o.members, "input hand-off: more sessions now owe key releases");
+                }
             }
         } else {
             // No set, or one from before a later commit (which already settled it): start afresh.
@@ -3115,7 +3120,7 @@ fn run_arb_fences_at(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator:
                 o.announced = true;
                 tracing::warn!(
                     sessions = ?o.members,
-                    "input hand-off: a superseded fence still owes key releases; retrying every 250 ms until the OS accepts or a later commit settles input"
+                    "input hand-off: a superseded fence still owes key releases; retrying about every 250 ms until the OS accepts or a later commit settles input"
                 );
             } else if now >= o.next_log {
                 o.next_log = now + OWED_REPEAT_LOG;
