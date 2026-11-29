@@ -2984,7 +2984,14 @@ struct OwedSet {
     next_log: std::time::Instant,
     /// The "still owes" line is written only once a first attempt actually left members behind.
     announced: bool,
+    /// When members were last offered to the OS. Once announced, attempts are spaced by [`OWED_RETRY_EVERY`].
+    last_attempt: Option<std::time::Instant>,
 }
+
+/// SEC-002: once an owed set has been announced (a first attempt was refused and logged), retry the OS at
+/// most this often instead of on every capture pass, so a permanently refusing OS is not hammered forever.
+/// The first attempt, before the announcement, is immediate; the drop rules are checked on every pass.
+const OWED_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// First owed-release error line, then repeated at this period.
 const OWED_FIRST_LOG: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3009,7 +3016,11 @@ const OWED_REPEAT_LOG: std::time::Duration = std::time::Duration::from_secs(300)
 /// the per-member cancel `release_keys` does, without freezing capture for several 5 s waits when a
 /// typist is stuck in `SendInput`.
 fn run_arb_fences(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &InputCoordinator) {
-    let now = std::time::Instant::now();
+    run_arb_fences_at(st, arb, coordinator, std::time::Instant::now());
+}
+
+/// [`run_arb_fences`] with an injected clock (the capture thread passes the real one).
+fn run_arb_fences_at(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &InputCoordinator, now: std::time::Instant) {
     let cancelled = std::cell::Cell::new(false);
     // true = released (or nothing to release)
     let release = |m: u64| {
@@ -3038,10 +3049,16 @@ fn run_arb_fences(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &I
         }
         let at = arb.last_committed();
         if let Some(o) = owed.as_mut().filter(|o| o.at_commit == at) {
+            let mut added = false;
             for m in f.members.drain(..) {
                 if !o.members.contains(&m) {
                     o.members.push(m);
+                    added = true;
                 }
+            }
+            // A newly owed member gets its first attempt at once, not after the set's backoff (1.3.43 review SEC-103).
+            if added {
+                o.last_attempt = None;
             }
         } else {
             // No set, or one from before a later commit (which already settled it): start afresh.
@@ -3057,12 +3074,19 @@ fn run_arb_fences(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &I
                 since: now,
                 next_log: now + OWED_FIRST_LOG,
                 announced: false,
+                last_attempt: None,
             });
         }
         false
     });
 
     if let Some(o) = owed.as_mut() {
+        // Backed off: the drop rules still run in the member loop below, but no release is offered to the OS
+        // until the retry interval has passed.
+        let backed_off = o.announced && o.last_attempt.is_some_and(|t| now < t + OWED_RETRY_EVERY);
+        if !backed_off {
+            o.last_attempt = Some(now);
+        }
         let mut keep = Vec::with_capacity(o.members.len());
         let mut dropped = false;
         for m in std::mem::take(&mut o.members) {
@@ -3077,7 +3101,7 @@ fn run_arb_fences(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &I
                 }
                 Mode::Owned { .. } => keep.push(m),
                 Mode::Blocked | Mode::Transitioning { .. } => {
-                    if !release(m) {
+                    if backed_off || !release(m) {
                         keep.push(m);
                     }
                 }
@@ -3091,7 +3115,7 @@ fn run_arb_fences(st: &mut ArbFenceState, arb: &InputArbiterHub, coordinator: &I
                 o.announced = true;
                 tracing::warn!(
                     sessions = ?o.members,
-                    "input hand-off: a superseded fence still owes key releases; retrying every pass until the OS accepts or a later commit settles input"
+                    "input hand-off: a superseded fence still owes key releases; retrying every 250 ms until the OS accepts or a later commit settles input"
                 );
             } else if now >= o.next_log {
                 o.next_log = now + OWED_REPEAT_LOG;
@@ -7213,6 +7237,8 @@ mod tests {
         cancels: Arc<std::sync::atomic::AtomicUsize>,
         st: ArbFenceState,
         done: std::sync::mpsc::Receiver<CommitOutcome>,
+        /// The injected clock: every `pass()` advances it past the owed-retry backoff, so a pass is a retry.
+        clock: std::time::Instant,
     }
 
     impl OwedRig {
@@ -7245,11 +7271,19 @@ mod tests {
             };
             hub.teardown_by_handle(1);
             assert_eq!(hub.mode(), Mode::Blocked);
-            Self { hub, coord, failing, attempts, cancels, st, done }
+            Self { hub, coord, failing, attempts, cancels, st, done, clock: std::time::Instant::now() }
         }
 
+        /// One capture pass, 300 ms after the previous one (past the owed-retry backoff).
         fn pass(&mut self) {
-            run_arb_fences(&mut self.st, &self.hub, &self.coord);
+            self.clock += std::time::Duration::from_millis(300);
+            let now = self.clock;
+            run_arb_fences_at(&mut self.st, &self.hub, &self.coord, now);
+        }
+        /// One capture pass at `clock + after`, without moving `clock` on.
+        fn pass_after(&mut self, after: std::time::Duration) {
+            let now = self.clock + after;
+            run_arb_fences_at(&mut self.st, &self.hub, &self.coord, now);
         }
         fn attempts(&self) -> usize {
             self.attempts.load(Ordering::SeqCst)
@@ -7391,6 +7425,7 @@ mod tests {
             since: now,
             next_log: now,
             announced: true,
+            last_attempt: None,
         });
         for _ in 0..3 {
             r.pass();
@@ -7457,6 +7492,39 @@ mod tests {
         assert!(r.nothing_queued());
         r.pass();
         assert_eq!(r.cancels(), 3, "an empty pass never cancels");
+    }
+
+    /// SEC-002: before the announcement the OS is offered the release at once; after it, at most once per
+    /// 250 ms however many capture passes run (injected time), and the drop rules still apply on a backed-off pass.
+    #[test]
+    fn a_refused_release_is_retried_at_most_every_250ms_after_the_announcement() {
+        use std::time::Duration;
+        let mut r = OwedRig::superseded();
+        r.clock += Duration::from_secs(1);
+        // First pass: the owed set is created and the release offered IMMEDIATELY (not yet announced).
+        r.pass_after(Duration::ZERO);
+        assert_eq!(r.attempts(), 1, "the first attempt is immediate");
+        assert!(r.st.owed.as_ref().is_some_and(|o| o.announced), "refused: the set is announced");
+        // A thousand capture passes (one per millisecond) over the next second: at most 5 further attempts
+        // would be allowed by 1 s / 250 ms; the first of them is exactly at +250 ms.
+        for ms in 1..=1000u64 {
+            r.pass_after(Duration::from_millis(ms));
+        }
+        let after = r.attempts() - 1;
+        assert!((1..=5).contains(&after), "{after} attempts in the second after the announcement");
+        assert!(r.held() && r.st.owed.is_some(), "still owed, only slower");
+        // Backed off, the drop rules still run: a commit drops the set without any release attempt.
+        let before = r.attempts();
+        r.claim_by_3();
+        r.pass_after(Duration::from_millis(1001));
+        assert_eq!(r.attempts(), before);
+        assert!(r.st.owed.is_none() && !r.hub.releases_owed());
+        // And once the OS accepts, the next permitted attempt clears a fresh set. (A new owed set starts
+        // un-announced, so it is offered at once again.)
+        let mut r = OwedRig::superseded();
+        r.failing.store(false, Ordering::SeqCst);
+        r.pass();
+        assert!(!r.held() && r.st.owed.is_none(), "accepted on the immediate first attempt");
     }
 
     /// The same thing through the REAL capture thread: a stuck hand fence superseded by its target

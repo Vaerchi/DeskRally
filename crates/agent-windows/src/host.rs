@@ -3242,7 +3242,7 @@ pub struct InputHandoffWiring {
     pub(crate) handle: u64,
     /// This session's signaling session id: how the viewers name it in `session_participants`.
     pub(crate) signaling_id: String,
-    /// docs/73: the `input_request_v1` feature gate (config; default OFF in production). Off means the
+    /// docs/73: the `input_request_v1` feature gate (config; default ON). Off means the
     /// announce and every request-for-control message are dropped silently and no audit kind of that
     /// feature is ever sealed.
     pub(crate) request_v1: bool,
@@ -6152,7 +6152,7 @@ pub async fn serve_session_with_ice(
                 // docs/73 request-for-control directives, in the order the hub decided them: a control message goes
                 // on THIS transport, an audit record is sealed into THIS chain (never a peer's). The hub queues
                 // one only for a session that announced `InputRequestCapable`, and the announce is dropped
-                // unless `input_request_v1` is on, so with the feature off this arm never runs.
+                // unless `input_request_v1` is on, so with the feature turned off this arm never runs.
                 Some(crate::session_directory::HandoffOutbound::Request(d)) => {
                     let sid_of = |h: u64| input_handoff.as_ref().and_then(|w| w.shared.arb.signaling_id_of(h));
                     match crate::request_wire::wire_of(&d, sid_of) {
@@ -6757,6 +6757,12 @@ pub async fn serve_session_with_ice(
                     match control::decode(&frame.payload) {
                         // Observer design v2: refused at dispatch, before any handler runs. Messages
                         // the handlers already refuse under view-only keep their own replies.
+                        // docs/73 (SEC-001): the five agent -> viewer request messages are never valid from a
+                        // viewer, in ANY session kind. Dropped silently, BEFORE the observer refusal below would
+                        // answer them with the "view-only observer session" error.
+                        Ok(ref msg) if crate::request_wire::is_agent_to_viewer_only(msg) => {
+                            tracing::debug!("dropping an agent-to-viewer request message a viewer must never send");
+                        }
                         Ok(ref msg) if observer && control::observer_rule(msg) == control::ObserverRule::Refuse => {
                             tracing::info!("observer session: refused a control message an observer may not send");
                             let reply = if matches!(msg, ControlMessage::SetKeepAwake { .. }) {

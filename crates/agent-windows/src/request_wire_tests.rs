@@ -307,3 +307,32 @@ fn an_observer_is_refused_ineligible_without_an_audit_record() {
     assert!(obs.log.iter().any(|w| result_outcome(w) == Some(Out::Ineligible)), "{:?}", obs.log);
     assert!(!obs.log.iter().any(is_requested_seal));
 }
+
+/// SEC-001: exactly the five agent -> viewer messages are dropped silently; every viewer -> agent one is not.
+#[test]
+fn the_five_agent_to_viewer_messages_are_recognised_and_nothing_else() {
+    let id = "aaaaaaaa-1111-4222-8333-444444444444".to_string();
+    for m in [
+        Cm::InputRequestAvailable { available: true },
+        Cm::InputControlRequestPending {
+            client_request_id: id.clone(),
+            request_id: id.clone(),
+            state: rmt_agent_core::control::InputRequestState::Shown,
+        },
+        Cm::InputControlRequestResult { client_request_id: id.clone(), request_id: None, outcome: Out::Busy },
+        Cm::InputControlRequested { request_id: id.clone(), from_session: "s".into(), expires_in_ms: 1 },
+        Cm::InputControlRequestWithdrawn { request_id: id.clone(), reason: Out::Failed },
+    ] {
+        assert!(is_agent_to_viewer_only(&m), "{m:?}");
+    }
+    for m in [
+        Cm::InputRequestCapable {},
+        Cm::RequestInputControl { client_request_id: id.clone(), retry: false },
+        Cm::WithdrawInputControlRequest { client_request_id: id.clone() },
+        Cm::InputControlPromptShown { request_id: id.clone() },
+        Cm::AnswerInputControlRequest { request_id: id, accept: true },
+        Cm::RequestMonitors,
+    ] {
+        assert!(!is_agent_to_viewer_only(&m), "{m:?}");
+    }
+}

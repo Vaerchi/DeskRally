@@ -66,7 +66,10 @@ pub const UPDATE_MANIFEST_FILE: &str = r"C:\rmt-agent\update-manifest.json";
 
 /// Deserialized helper configuration. All fields tolerate absence so a partial hand-written config
 /// still loads (a missing `device_id` is filled in and persisted on first run).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// `Default` is "an empty config.json": every field takes its serde default, so a field whose default is
+/// not the type's zero (`input_request_v1`) is ON here exactly as it is when the key is absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelperConfig {
     /// Permit local interactive users to record through the SYSTEM writer. Off by default.
     /// Recordings stay in the service-owned folder; no caller paths are accepted.
@@ -74,11 +77,10 @@ pub struct HelperConfig {
     pub allow_cli_recording: bool,
     /// docs/73 request-for-control: advertise and answer `InputRequestCapable`, route the request
     /// messages, and seal the `input_control_requested` / `input_control_request_closed` audit kinds.
-    /// **OFF by default.** A release that carries this code must not emit those audit kinds before the
-    /// control plane can decode them (an old decoder refuses an unknown kind and wedges the chain), so the
-    /// operator turns it on only after the decoder ships (config.json `"input_request_v1": true`). Off means
-    /// the agent behaves exactly as before: the announce and every request message are dropped silently.
-    #[serde(default)]
+    /// **ON by default** (the control-plane decoder for those audit kinds is live). Set
+    /// `"input_request_v1": false` in config.json to turn it off: the agent then behaves as it did before
+    /// the feature, and the announce and every request message are dropped silently.
+    #[serde(default = "rmt_agent_core::control::default_true")]
     pub input_request_v1: bool,
     /// Signaling WebSocket URL. `None`/absent ⇒ streaming disabled (proof-loop fallback).
     #[serde(default)]
@@ -306,6 +308,12 @@ pub const DEFAULT_TRANSFER_DIR: &str = r"C:\rmt-agent\transfers";
 /// the two constants cannot drift into naming different places.
 pub const DEFAULT_RECORDING_DIR: &str = r"C:\rmt-agent\recordings";
 
+impl Default for HelperConfig {
+    /// An empty config.json: every field takes its serde default (so `input_request_v1` is on, as when absent).
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("an empty config parses: every field has a serde default")
+    }
+}
 impl HelperConfig {
     /// The configured transfer root, or [`DEFAULT_TRANSFER_DIR`] if unset/empty.
     pub fn transfer_dir_or_default(&self) -> std::path::PathBuf {
@@ -871,17 +879,18 @@ mod tests {
         assert_eq!((q.max_bitrate_bps, q.max_fps, q.adaptive), (None, None, None));
     }
 
-    /// docs/73: `input_request_v1` is OFF unless the operator turns it on (a release that carries the
-    /// code must not emit the new audit kinds before the control plane can decode them).
+    /// docs/73: `input_request_v1` is ON unless the operator turns it off (the control-plane decoder is live).
     #[test]
-    fn input_request_v1_defaults_off_and_is_read_from_the_config() {
+    fn input_request_v1_defaults_on_and_an_explicit_false_turns_it_off() {
         let absent: HelperConfig = serde_json::from_str("{}").unwrap();
-        assert!(!absent.input_request_v1);
-        assert!(!HelperConfig::default().input_request_v1);
+        assert!(absent.input_request_v1, "an absent key means on");
+        assert!(HelperConfig::default().input_request_v1, "Default agrees with an absent key");
+        let off: HelperConfig = serde_json::from_str(r#"{"input_request_v1": false}"#).unwrap();
+        assert!(!off.input_request_v1);
         let on: HelperConfig = serde_json::from_str(r#"{"input_request_v1": true}"#).unwrap();
         assert!(on.input_request_v1);
-        let round: HelperConfig = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
-        assert!(round.input_request_v1);
+        let round: HelperConfig = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!round.input_request_v1, "an explicit false survives a write and re-read");
     }
 
     #[test]

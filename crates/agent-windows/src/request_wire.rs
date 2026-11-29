@@ -149,6 +149,19 @@ pub(crate) fn wire_of(d: &Directive, sid_of: impl Fn(u64) -> Option<String>) -> 
     }
 }
 
+/// The five request-for-control messages only the AGENT ever sends. A viewer reflecting one is dropped
+/// silently in every session kind (observers included: no "view-only observer" error reply).
+pub(crate) fn is_agent_to_viewer_only(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::InputRequestAvailable { .. }
+            | ControlMessage::InputControlRequestPending { .. }
+            | ControlMessage::InputControlRequestResult { .. }
+            | ControlMessage::InputControlRequested { .. }
+            | ControlMessage::InputControlRequestWithdrawn { .. }
+    )
+}
+
 /// What the session loop must do after [`handle_inbound`].
 #[derive(Debug)]
 pub(crate) enum Inbound<P> {

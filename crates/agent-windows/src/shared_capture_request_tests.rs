@@ -773,12 +773,13 @@ fn deadline_abort_blocks_fails_the_request_and_leaves_the_owed_set() {
     coord.inject(1, InputEvent::Key { code: 0x53, down: true }).unwrap();
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut st = ArbFenceState { fences: vec![DeferredFence { id: t.id, members: vec![1], done: Some(tx) }], owed: None };
-    run_arb_fences(&mut st, &r.hub, &coord);
+    let t0 = Instant::now();
+    run_arb_fences_at(&mut st, &r.hub, &coord, t0);
     assert!(st.fences.is_empty(), "no longer in flight, never commits");
     assert!(st.owed.is_some() && r.hub.releases_owed(), "the refused key-up is owed");
     assert_eq!(r.hub.last_committed(), 1);
     failing.store(false, Ordering::SeqCst);
-    run_arb_fences(&mut st, &r.hub, &coord);
+    run_arb_fences_at(&mut st, &r.hub, &coord, t0 + Duration::from_millis(300));
     assert!(st.owed.is_none() && !r.hub.releases_owed());
 }
 
@@ -797,7 +798,7 @@ fn an_owed_set_makes_requests_busy_through_the_published_flag() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut st = ArbFenceState { fences: vec![DeferredFence { id: t.id, members: vec![1], done: Some(tx) }], owed: None };
     hub.sweep_requests(r.t(11)); // deadline abort -> Blocked
-    run_arb_fences(&mut st, hub, &coord);
+    run_arb_fences_at(&mut st, hub, &coord, Instant::now());
     assert!(hub.releases_owed() && st.owed.is_some(), "the refused key-up is owed");
     // Blocked: no_holder wins over busy.
     assert!(matches!(r.req(4, 5, 20), RequestReply::Result { outcome: Resolved::Refusal(Refusal::NoHolder), .. }));
@@ -806,7 +807,7 @@ fn an_owed_set_makes_requests_busy_through_the_published_flag() {
     assert!(matches!(hub.commit_at(claim.id, r.t(21)), CommitOutcome::Owned { .. }));
     assert!(hub.releases_owed(), "the flag lags until the next capture pass");
     assert!(matches!(r.req(4, 6, 30), RequestReply::Result { outcome: Resolved::Refusal(Refusal::Busy), .. }));
-    run_arb_fences(&mut st, hub, &coord);
+    run_arb_fences_at(&mut st, hub, &coord, Instant::now() + Duration::from_millis(300));
     assert!(!hub.releases_owed(), "the commit dropped the owed set");
 }
 
