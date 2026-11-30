@@ -22,6 +22,7 @@ import {
   startRecording,
   stopRecording,
   ControlClient,
+  sessionLimitWarningText,
   type ControlMessage,
   type MonitorDesc,
   type QualitySettings,
@@ -1001,6 +1002,22 @@ describe("control codec: screenshot (wire-compat with Rust control.rs)", () => {
     expect(decodeControl(new TextEncoder().encode(`{"t":"SessionEndedByGuest"}`))).toEqual({
       t: "SessionEndedByGuest",
     });
+  });
+
+  it("SessionLimitWarning → adjacently-tagged JSON (mirrors Rust literal), routed, and worded in minutes", () => {
+    const wire = `{"t":"SessionLimitWarning","c":{"remaining_secs":600}}`;
+    expect(dec(encodeControl({ t: "SessionLimitWarning", c: { remaining_secs: 600 } }))).toBe(wire);
+    expect(decodeControl(new TextEncoder().encode(wire))).toEqual({ t: "SessionLimitWarning", c: { remaining_secs: 600 } });
+    for (const bad of [`{}`, `{"remaining_secs":-1}`, `{"remaining_secs":1.5}`, `{"remaining_secs":"600"}`]) {
+      expect(() => decodeControl(new TextEncoder().encode(`{"t":"SessionLimitWarning","c":${bad}}`))).toThrow();
+    }
+    const got: number[] = [];
+    new ControlClient(() => {}, { onSessionLimitWarning: (s) => got.push(s) }).handleMessage(new TextEncoder().encode(wire));
+    expect(got).toEqual([600]);
+    expect(sessionLimitWarningText(600)).toBe(
+      "This session ends in about 10 minutes (this machine's maximum session length). Reconnect afterwards to continue.",
+    );
+    expect(sessionLimitWarningText(20)).toMatch(/about 1 minute \(/);
   });
 
   it("TransferDir → adjacently-tagged JSON (mirrors Rust literal)", () => {

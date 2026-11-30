@@ -186,7 +186,7 @@ pub struct HelperConfig {
     /// tests can point enrollment at a temp file; production leaves it absent.
     #[serde(default)]
     pub identity_path: Option<String>,
-    /// Longest a single remote-control session may run, in seconds. `None`/absent ⇒ 4 hours.
+    /// Longest a single remote-control session may run, in seconds. `None`/absent ⇒ 12 hours.
     ///
     /// This was a hardcoded 5 minutes until it was discovered that it made the product unusable —
     /// every session ended mid-work. It is a RESOURCE bound (a session holds a capture thread and a

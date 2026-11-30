@@ -2956,7 +2956,7 @@ fn run_encoder_loop(
                 // real consumer rate is this thread's. Measured before this existed: a 600 ms
                 // overload peaked 106 frames deep and an 1800 ms one 315 — linear in elapsed time,
                 // ~175 frames/s, i.e. 1.4 GiB/s of 1080p BGRA with nothing bounding it and a
-                // session cap of four hours.
+                // session cap of hours (4 h then; 12 h by default since agent 1.3.46).
                 //
                 // A stale screen frame has no value: the receiver wants what the screen looks like
                 // NOW, so encoding a backlog spends CPU and bandwidth arriving late at a picture

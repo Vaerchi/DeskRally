@@ -63,10 +63,10 @@ func (s *PgGuestEndStore) EndSessionForDevice(ctx context.Context, tenantID, ses
 		}
 		var id, machineID string
 		err = tx.QueryRow(ctx, `
-			UPDATE session_record SET ended_at = $3
+			UPDATE session_record SET ended_at = $3, end_reason = coalesce(end_reason, $5)
 			WHERE tenant_id = $1 AND id = $2 AND ended_at IS NULL AND machine_id = $4
 			RETURNING id::text, machine_id::text
-		`, tenantID, sessionID, at, lockedMachine).Scan(&id, &machineID)
+		`, tenantID, sessionID, at, lockedMachine, string(reason)).Scan(&id, &machineID)
 		if err == nil {
 			meta := map[string]string{
 				"actor_kind": "device", "device_id": canonicalUUIDish(deviceID),

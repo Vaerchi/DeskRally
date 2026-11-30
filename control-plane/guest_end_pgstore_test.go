@@ -105,7 +105,9 @@ func TestPgGuestEndContract(t *testing.T) {
 	if got, err := store.EndSessionForDevice(ctx, f.tenant, leased.ID, device, time.Now().UTC(), SessionEndReport{Reason: EndReasonLeaseLapsed, QueueAgeMs: &age}); err != nil || got != GuestEndEnded {
 		t.Fatalf("lease_lapsed end = %s, %v", got, err)
 	}
-	checkEnded(leased.ID, true)
+	if rec := checkEnded(leased.ID, true); rec.EndReason != "lease_lapsed" {
+		t.Fatalf("session_record.end_reason = %q, want the agent's lease_lapsed (deployment 11-29: it stayed NULL)", rec.EndReason)
+	}
 	wantReason, wantQueueAge = "lease_lapsed", "4321"
 	checkAudit(leased.ID, machine, 1)
 	wantReason, wantQueueAge = "guest_ended", ""

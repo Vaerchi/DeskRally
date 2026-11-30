@@ -65,6 +65,24 @@ async fn signaling_reachable(url: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Connect the controller, retrying ONLY while signaling says the agent is not registered yet (the
+/// start-up race; see e2e_quality.rs's `connect_controller` for why attempts, not a deadline). Any other
+/// error fails at once, so a real failure is never retried into a pass.
+async fn connect_when_registered(url: &str, role: impl Fn() -> Role) -> WebRtcTransport {
+    const ATTEMPTS: usize = 6;
+    for attempt in 1..=ATTEMPTS {
+        match WebRtcTransport::connect(url, role()).await {
+            Ok(t) => return t,
+            Err(e) if e.contains("not registered or offline") && attempt < ATTEMPTS => {
+                eprintln!("connect attempt {attempt}/{ATTEMPTS}: agent not registered yet ({e}); retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("controller connect: {e:?}"),
+        }
+    }
+    unreachable!("the last attempt either returns or panics")
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -203,12 +221,12 @@ async fn signed_grant_gates_backstage_over_webrtc() {
         .await
     });
 
-    // Give the agent a moment to register before the controller asks to reach it.
+    // A short head start, then a bounded retry while the agent finishes registering (a fixed 700 ms
+    // alone flaked under load, 1.3.46 release suite 11-30). A fresh ticket per attempt.
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let mut controller = WebRtcTransport::connect(&url, Role::controller(agent_device, session_ticket(&issuer, agent_device, session_id, technician_id)))
-        .await
-        .expect("controller connect");
+    let mut controller =
+        connect_when_registered(&url, || Role::controller(agent_device, session_ticket(&issuer, agent_device, session_id, technician_id))).await;
 
     let request_json = r#"{"type":"GetSystemInfo"}"#;
 
@@ -358,9 +376,7 @@ async fn dev_mode_backstage_uses_demo_grant() {
 
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let mut controller = WebRtcTransport::connect(&url, Role::dev_controller(agent_device))
-        .await
-        .expect("controller connect");
+    let mut controller = connect_when_registered(&url, || Role::dev_controller(agent_device)).await;
 
     controller
         .send_frame(Frame::new(ChannelId::Backstage, r#"{"type":"GetSystemInfo"}"#.as_bytes().to_vec()))
@@ -438,9 +454,7 @@ async fn attended_guest_denies_backstage_without_a_signed_grant() {
 
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let mut controller = WebRtcTransport::connect(&url, Role::dev_controller(agent_device))
-        .await
-        .expect("controller connect");
+    let mut controller = connect_when_registered(&url, || Role::dev_controller(agent_device)).await;
 
     let kill_json =
         r#"{"type":"KillProcess","data":{"pid":4294967295,"image":"nonexistent.exe","owner":""}}"#;

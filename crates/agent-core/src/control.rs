@@ -897,6 +897,15 @@ pub enum ControlMessage {
     /// agent → controller (remote support): the guest revoked access at the controlled machine.
     /// Sent before teardown so the controller stops automatic session recovery.
     SessionEndedByGuest,
+    /// agent → controller: the session reaches this machine's maximum session length (agent config
+    /// `max_session_secs`, default 12 h) in about `remaining_secs`. Sent ONCE, ~10 minutes before, and
+    /// only when the limit is at least 20 minutes. Informational: nothing changes until the limit itself
+    /// ends the session. An older console drops it as an unknown variant (2026-11-29: a 4 h session was
+    /// ended mid-work with no warning).
+    SessionLimitWarning {
+        /// Seconds until the limit ends the session, measured when the warning is sent.
+        remaining_secs: u32,
+    },
     /// agent → controller: the agent's configured file-transfer root, advertised once at session
     /// start alongside the initial [`ControlMessage::MonitorList`]. The viewer uses this path to
     /// determine which file-browser entries are inside the transfer root (and therefore downloadable).
@@ -1462,6 +1471,7 @@ pub fn observer_rule(msg: &ControlMessage) -> ObserverRule {
         | ControlMessage::RecordingStopped { .. }
         | ControlMessage::SessionEnding { .. }
         | ControlMessage::SessionEndedByGuest
+        | ControlMessage::SessionLimitWarning { .. }
         | ControlMessage::TransferDir { .. }
         | ControlMessage::AdminRightsAvailable { .. }
         | ControlMessage::AdminRightsResult { .. }

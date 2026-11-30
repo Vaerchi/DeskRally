@@ -99,10 +99,28 @@ const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:8080/ws";
 /// that path into an indefinite one. (The encoder queue itself was the concrete instance of that
 /// worry when this constant was raised in loop 16; it is bounded as of loop 17 by drain-to-latest,
 /// so this bound now guards the remaining per-session resources rather than a known growth path.)
-/// Four hours is longer than any plausible single support session
-/// and short enough that a forgotten window does not hold resources overnight. Configurable per
-/// machine via `max_session_secs`.
-const DEFAULT_STREAM_MAX_RUN: Duration = Duration::from_secs(4 * 60 * 60);
+/// **Raised from four to twelve hours (2026-11-29):** an operator may work on their own machines through
+/// DeskRally for a whole day, and a 4 h session was ended mid-work with no warning. Twelve hours
+/// covers a working day and still ends a window forgotten overnight; with no
+/// idle timeout configured by default (tenant default_max_idle_seconds = 0) this is the only bound
+/// on a forgotten console. Configurable per machine via `max_session_secs`.
+const DEFAULT_STREAM_MAX_RUN: Duration = Duration::from_secs(12 * 60 * 60);
+/// How long before `max_session` the console is warned that the limit will end the session.
+const SESSION_LIMIT_WARNING: Duration = Duration::from_secs(10 * 60);
+
+/// When, after the session starts, to send the one [`ControlMessage::SessionLimitWarning`]: `None` for a
+/// limit under twice the warning (a 15-minute limit warned at minute 5 is noise, not notice).
+fn session_limit_warning_after(max_session: Duration) -> Option<Duration> {
+    (max_session >= SESSION_LIMIT_WARNING * 2).then(|| max_session - SESSION_LIMIT_WARNING)
+}
+
+/// Whether the group policy's max-duration warning is due at `now_ms`: inside the last
+/// [`SESSION_LIMIT_WARNING`] before `deadline_ms`, and only for a limit long enough to warn at all.
+fn policy_limit_warning_due(session_start_ms: i64, deadline_ms: i64, now_ms: i64) -> bool {
+    let warn_ms = SESSION_LIMIT_WARNING.as_millis() as i64;
+    deadline_ms - session_start_ms >= 2 * warn_ms && now_ms < deadline_ms && now_ms >= deadline_ms - warn_ms
+}
+
 /// Default target capture/encode rate for the `stream` subcommand.
 const DEFAULT_STREAM_FPS: u32 = 30;
 
@@ -3054,7 +3072,7 @@ pub struct SessionOptions {
     /// Where this session records WHY binding ended it (the `cause`), for a caller that reports the outcome (the
     /// attended path shows the guest a reason instead of "the technician's session ended"). `None`: nobody asks.
     pub binding_end: Option<Arc<std::sync::OnceLock<&'static str>>>,
-    /// Longest a single session may run. Default: [`DEFAULT_STREAM_MAX_RUN`] (4 hours).
+    /// Longest a single session may run. Default: [`DEFAULT_STREAM_MAX_RUN`] (12 hours).
     ///
     /// This is a resource bound, not a policy one: it exists so a session that is never closed
     /// cleanly cannot hold a capture thread and a libvpx context forever. Lower it on a machine
@@ -5516,6 +5534,8 @@ pub async fn serve_session_with_ice(
     // Set on the FIRST verified policy that carries a non-zero limit; never relaxed (the limit is a
     // fixed group property, not something the control plane ratchets). `None` = unlimited.
     let mut duration_deadline_ms: Option<i64> = None;
+    // One SessionLimitWarning ~10 minutes before that deadline (same rule as the agent's own max_session).
+    let mut policy_limit_warned = false;
     // Idle timeout in ms derived from the group's max_idle_seconds. Updated unconditionally on
     // every verified policy so a group-policy change that tightens or clears the limit takes effect
     // at the next renewal; 0 = unlimited. Unlike the duration deadline, this is a rolling window,
@@ -5714,6 +5734,15 @@ pub async fn serve_session_with_ice(
     // announcements; the lease decision only ever depends on the clock, never on the tick count.
     let mut lease_tick = tokio::time::interval(LEASE_TICK);
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One warning ~10 minutes before `max_session` ends this session (2026-11-29: a 4 h session was ended
+    // mid-work with no warning). None when the limit is too short for a warning to mean anything.
+    let limit_warn_at = session_limit_warning_after(max_session)
+        // checked: a huge configured max_session_secs ("unlimited") must mean no warning, not a panic (1.3.46 review SEC-401).
+        .and_then(|after| start.checked_add(after))
+        .map(tokio::time::Instant::from_std);
+    let mut limit_warned = limit_warn_at.is_none();
+    let limit_warn_sleep = tokio::time::sleep_until(limit_warn_at.unwrap_or_else(tokio::time::Instant::now));
+    tokio::pin!(limit_warn_sleep);
 
     // docs/69: the binding clock starts HERE, where the loop can first read the console's BindStart. Local startup
     // above (the guest window can take seconds on a busy machine) must not eat an honest console's window
@@ -5942,6 +5971,19 @@ pub async fn serve_session_with_ice(
                         end_reason.get_or_insert(rmt_protocol::signaling::SessionEndReason::LeaseLapsed);
                         input_open = false;
                         video_open = false;
+                    }
+                }
+                // Warn the console once, ~10 minutes before the group's max-duration deadline below.
+                if let Some(deadline) = duration_deadline_ms {
+                    let now = now_unix_ms();
+                    if !policy_limit_warned && policy_limit_warning_due(session_start_unix_ms, deadline, now) {
+                        policy_limit_warned = true;
+                        if binding.open() {
+                            let remaining_secs = u32::try_from((deadline - now) / 1_000).unwrap_or(u32::MAX);
+                            tracing::info!(remaining_secs, "session: group maximum duration approaching; warning the console");
+                            let payload = control::encode(&ControlMessage::SessionLimitWarning { remaining_secs });
+                            let _ = transport.send_frame(Frame::new(ChannelId::Control, payload)).await;
+                        }
                     }
                 }
                 // GROUP MAX-DURATION ENFORCEMENT. If a lease carried max_session_duration_seconds
@@ -8774,6 +8816,7 @@ pub async fn serve_session_with_ice(
                         | Ok(ControlMessage::RecordingStopped { .. })
                         | Ok(ControlMessage::SessionEnding { .. })
                         | Ok(ControlMessage::SessionEndedByGuest)
+                        | Ok(ControlMessage::SessionLimitWarning { .. })
                         | Ok(ControlMessage::TransferDir { .. })
                         | Ok(ControlMessage::SelectMonitorAccepted { .. })
                         | Ok(ControlMessage::MonitorPinned { .. })
@@ -8808,6 +8851,23 @@ pub async fn serve_session_with_ice(
             _ = request_sweep_tick.tick(), if input_handoff.as_ref().is_some_and(|w| w.request_v1) => {
                 if let Some(w) = &input_handoff {
                     w.shared.arb.sweep_requests(Instant::now());
+                }
+            }
+            // One-shot session-limit warning (`limit_warn_at`); disabled once sent, so the completed sleep is never polled again.
+            _ = &mut limit_warn_sleep, if !limit_warned => {
+                limit_warned = true;
+                // docs/69: never to an unverified peer of an enforcing session (as the end notice).
+                if binding.open() {
+                    let remaining_secs = u32::try_from(max_session.saturating_sub(start.elapsed()).as_secs()).unwrap_or(u32::MAX);
+                    tracing::info!(remaining_secs, "session: maximum session length approaching; warning the console");
+                    let payload = control::encode(&ControlMessage::SessionLimitWarning { remaining_secs });
+                    if let Err(e) = transport.send_frame(Frame::new(ChannelId::Control, payload)).await {
+                        // Same as the quality-stats arm: a dead peer must end the loop, not wait out max_session.
+                        tracing::debug!(error = %e, "session-limit warning send failed");
+                        keep_awake.close();
+                        input_open = false;
+                        video_open = false;
+                    }
                 }
             }
             // M11: 1 Hz quality telemetry, only once the controller has proved it speaks quality.
@@ -12264,6 +12324,27 @@ mod session_end_report_order_tests {
         assert!(after_fence.contains(concat!("if !end_notice_", "sent {")), "teardown must skip ends already announced");
         let window = after_fence.find(concat!("s.ended();\n", "        s.close();")).expect("guest window teardown");
         assert!(notice.unwrap() < window, "the notice goes out before the guest window says ENDED");
+    }
+
+    #[test]
+    fn the_session_limit_warning_comes_ten_minutes_early_and_only_for_a_real_limit() {
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        assert_eq!(super::session_limit_warning_after(h(12)), Some(h(12) - Duration::from_secs(600)));
+        assert_eq!(super::session_limit_warning_after(Duration::from_secs(20 * 60)), Some(Duration::from_secs(600)));
+        assert_eq!(super::session_limit_warning_after(Duration::from_secs(19 * 60)), None, "too short to warn");
+        assert_eq!(super::session_limit_warning_after(Duration::from_secs(60)), None);
+        // SEC-401: an "unlimited" configured limit yields an instant the clock cannot hold -> no warning, never a panic.
+        let huge = super::session_limit_warning_after(Duration::from_secs(u64::MAX)).expect("long enough to warn");
+        assert!(std::time::Instant::now().checked_add(huge).is_none());
+        assert_eq!(super::DEFAULT_STREAM_MAX_RUN, h(12), "the default limit (raised from 4 h 2026-11-29)");
+        // The group policy's limit follows the same rule, on wall-clock milliseconds.
+        let (start, m) = (1_000_000i64, 60_000i64);
+        let deadline = start + 60 * m;
+        assert!(!super::policy_limit_warning_due(start, deadline, deadline - 11 * m));
+        assert!(super::policy_limit_warning_due(start, deadline, deadline - 10 * m));
+        assert!(super::policy_limit_warning_due(start, deadline, deadline - 1));
+        assert!(!super::policy_limit_warning_due(start, deadline, deadline), "at the deadline it ends instead");
+        assert!(!super::policy_limit_warning_due(start, start + 19 * m, start + 10 * m), "too short to warn");
     }
 
     #[test]

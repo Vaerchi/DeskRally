@@ -460,6 +460,9 @@ export type ControlMessage =
   | { t: "SessionEnding"; c: { uninstall: boolean } }
   // agent → controller: the guest revoked access; stop automatic session recovery before teardown.
   | { t: "SessionEndedByGuest" }
+  // agent → controller: this machine's maximum session length ends the session in about `remaining_secs`
+  // (sent once, ~10 minutes before). Informational.
+  | { t: "SessionLimitWarning"; c: { remaining_secs: number } }
   // agent → controller: the agent's configured file-transfer root, sent once at session start
   // alongside the initial `MonitorList`. The viewer uses this to determine which file-browser
   // entries are downloadable (path must be inside the root). Mirrors `config.json` `transfer_dir`,
@@ -851,6 +854,9 @@ export function encodeControl(msg: ControlMessage): Uint8Array {
     case "SessionEnding":
       obj = { t: msg.t, c: { uninstall: msg.c.uninstall } };
       break;
+    case "SessionLimitWarning":
+      obj = { t: msg.t, c: { remaining_secs: msg.c.remaining_secs } };
+      break;
     case "TransferDir":
       obj = { t: msg.t, c: { path: msg.c.path } };
       break;
@@ -940,6 +946,12 @@ function decodeQuality(v: unknown): QualitySettings {
 }
 
 /** Decode one {@link ControlMessage} from canonical JSON wire bytes. Throws on a malformed shape. */
+/** The console's notice for a `SessionLimitWarning`: whole minutes, never "0 minutes". */
+export function sessionLimitWarningText(remainingSecs: number): string {
+  const mins = Math.max(1, Math.round(remainingSecs / 60));
+  return `This session ends in about ${mins} minute${mins === 1 ? "" : "s"} (this machine's maximum session length). Reconnect afterwards to continue.`;
+}
+
 export function decodeControl(bytes: Uint8Array): ControlMessage {
   if (bytes.length === 0) throw new Error("empty control payload");
   const obj = JSON.parse(decoder.decode(bytes)) as { t?: string; c?: unknown };
@@ -1025,6 +1037,14 @@ export function decodeControl(bytes: Uint8Array): ControlMessage {
     }
     case "SessionEndedByGuest":
       return { t: "SessionEndedByGuest" };
+    case "SessionLimitWarning": {
+      const c = obj.c as { remaining_secs?: unknown } | undefined;
+      const n = c?.remaining_secs;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+        throw new Error("malformed SessionLimitWarning");
+      }
+      return { t: "SessionLimitWarning", c: { remaining_secs: n } };
+    }
     case "InstallSessionPolicy": {
       const c = obj.c as { signed_policy?: unknown } | undefined;
       if (!c || typeof c.signed_policy !== "string") throw new Error("malformed InstallSessionPolicy");
@@ -1869,6 +1889,8 @@ export class ControlClient {
   private readonly onSessionEnding?: (uninstall: boolean) => void;
   /** Optional callback fired when the guest revokes access at the controlled machine. */
   private readonly onSessionEndedByGuest?: () => void;
+  /** Optional callback fired once, ~10 minutes before the machine's maximum session length ends the session. */
+  private readonly onSessionLimitWarning?: (remainingSecs: number) => void;
   /** Optional callback fired when the agent advertises its file-transfer root at session start
    *  (alongside `MonitorList`). The path mirrors the agent's `config.json` `transfer_dir`, or the
    *  default `C:\rmt-agent\transfers` when absent. */
@@ -1950,6 +1972,7 @@ export class ControlClient {
       onRecordingStopped?: (result: RecordingResult, audit: SealedAuditEvent) => void;
       onSessionEnding?: (uninstall: boolean) => void;
       onSessionEndedByGuest?: () => void;
+      onSessionLimitWarning?: (remainingSecs: number) => void;
       onSessionPolicyInstalled?: (access: string, viewOnly: boolean, allowRecording: boolean, requireRecording: boolean, maxSessionDurationSeconds: number) => void;
       /** docs/69: the agent's binding proof (step 2). */
       onBindAgentProof?: (agentNonceHex: string, sigHex: string) => void;
@@ -1997,6 +2020,7 @@ export class ControlClient {
     this.onRecordingStopped = handlers.onRecordingStopped;
     this.onSessionEnding = handlers.onSessionEnding;
     this.onSessionEndedByGuest = handlers.onSessionEndedByGuest;
+    this.onSessionLimitWarning = handlers.onSessionLimitWarning;
     this.onTransferDir = handlers.onTransferDir;
     this.onAdminRightsAvailable = handlers.onAdminRightsAvailable;
     this.onKeepAwakeState = handlers.onKeepAwakeState;
@@ -2406,6 +2430,9 @@ export class ControlClient {
         break;
       case "SessionEndedByGuest":
         this.onSessionEndedByGuest?.();
+        break;
+      case "SessionLimitWarning":
+        this.onSessionLimitWarning?.(msg.c.remaining_secs);
         break;
       case "TransferDir":
         this.onTransferDir?.(msg.c.path);

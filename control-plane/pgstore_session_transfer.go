@@ -436,9 +436,11 @@ func (s *PgSessionTransferStore) finalizeTx(ctx context.Context, tx pgx.Tx, tena
 			return err
 		}
 		endedS1 = ct.RowsAffected() == 1
-	} else if s1.EndReason == nil {
+	} else if s1.EndReason == nil || *s1.EndReason != "transferred" {
+		// The agent's end report usually lands first and records its own reason (viewer_left, other, ...);
+		// a completed transfer is the more specific truth, so it replaces that reason.
 		if _, err := tx.Exec(ctx, `UPDATE session_record SET end_reason = 'transferred'
-		                            WHERE tenant_id = $1 AND id = $2 AND end_reason IS NULL`, tenantID, t.SessionID); err != nil {
+		                            WHERE tenant_id = $1 AND id = $2 AND end_reason IS DISTINCT FROM 'transferred'`, tenantID, t.SessionID); err != nil {
 			return err
 		}
 	}

@@ -63,6 +63,7 @@ fn observer_rule_refuses_agent_to_controller_messages() {
         ControlMessage::BackstageFeatures { features: vec!["confirm".into()] },
         ControlMessage::ViewOnlyApplied { enabled: true },
         ControlMessage::SessionEndedByGuest,
+        ControlMessage::SessionLimitWarning { remaining_secs: 600 },
     ];
     for msg in messages {
         assert!(matches!(observer_rule(&msg), ObserverRule::Refuse), "{msg:?}");
@@ -1285,6 +1286,14 @@ fn session_ending_round_trips() {
 #[test]
 fn session_ended_by_guest_is_a_bare_tag() {
     round_trip(ControlMessage::SessionEndedByGuest, r#"{"t":"SessionEndedByGuest"}"#);
+}
+
+#[test]
+fn session_limit_warning_wire_shape() {
+    round_trip(
+        ControlMessage::SessionLimitWarning { remaining_secs: 600 },
+        r#"{"t":"SessionLimitWarning","c":{"remaining_secs":600}}"#,
+    );
 }
 
 #[test]

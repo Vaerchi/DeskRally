@@ -478,3 +478,31 @@ func TestPgTimelyReportSurvivesATransientFinalizeFailure(t *testing.T) {
 		t.Fatalf("an on-time report judged late after a transient failure: %v", out)
 	}
 }
+
+// Deployment 11-29: an agent-reported end now records its reason in session_record.end_reason. When that
+// report lands before the transfer finalizes (the usual order), the completed transfer still wins:
+// end_reason ends as 'transferred', not the agent's 'viewer_left'.
+func TestPgTransferReplacesTheAgentsEarlierEndReason(t *testing.T) {
+	h := newPgTransferHarness(t)
+	ctx := context.Background()
+	s1 := h.startVouched(h.alice)
+	id := h.mustOffer(h.alice, s1, h.bob)
+	h.mustAccept(h.bob, id)
+	ends := NewPgGuestEndStore(h.app, NewPgMgmtAuditStore(h.app))
+	if got, err := ends.EndSessionForDevice(ctx, h.tenant, s1, transferTestDevice, time.Now().UTC(),
+		SessionEndReport{Reason: EndReasonViewerLeft}); err != nil || got != GuestEndEnded {
+		t.Fatalf("agent end = %s, %v", got, err)
+	}
+	if rec := h.session(s1); rec.EndReason != "viewer_left" {
+		t.Fatalf("after the agent's report end_reason = %q, want viewer_left", rec.EndReason)
+	}
+	if err := h.transfers.RecordAgentEnded(ctx, h.tenant, s1, time.Now().UTC(), h.srv(h.bob).transferAdmitter(h.tenant)); err != nil {
+		t.Fatal(err)
+	}
+	if tr := h.transfer(id); tr.State != TransferAccepted {
+		t.Fatalf("offer = %+v", tr)
+	}
+	if rec := h.session(s1); rec.EndReason != "transferred" {
+		t.Fatalf("end_reason = %q after the transfer completed, want transferred", rec.EndReason)
+	}
+}

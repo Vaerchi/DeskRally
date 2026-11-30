@@ -117,6 +117,7 @@ import {
   isHexColor,
   isLogoDataUri,
   ControlClient,
+  sessionLimitWarningText,
   ControlPlaneClient,
   ControlPlaneError,
   FileTransferClient,
@@ -1955,6 +1956,10 @@ export default function App() {
           onSessionEndedByGuest: () => {
             recovery.current?.refuse("The guest ended the session. Reconnect manually if they allow it.");
             setEndSessionStatus("The guest ended the session");
+          },
+          // The machine's maximum session length is ~10 minutes away (agent 1.3.46+; older agents never send it).
+          onSessionLimitWarning: (remainingSecs) => {
+            setEndSessionStatus(sessionLimitWarningText(remainingSecs));
           },
           // Task 4: the agent tells us its configured transfer root at session start. Store in both
           // state (so the file-browser shortcut button navigates to the right path) and a ref (so
