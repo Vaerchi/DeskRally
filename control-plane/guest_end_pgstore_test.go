@@ -125,6 +125,19 @@ func TestPgGuestEndContract(t *testing.T) {
 	}
 	call(f.tenant, admin.ID, device, GuestEndAlreadyEnded)
 	checkAudit(admin.ID, machine, 0)
+	// 11-30: a row another path ended WITHOUT a reason gets the agent's reason from the late report...
+	if rec := checkEnded(admin.ID, true); rec.EndReason != "guest_ended" {
+		t.Fatalf("end_reason after a late agent report = %q, want the agent's guest_ended", rec.EndReason)
+	}
+	// ...but a reason the ending path recorded itself is never overwritten.
+	byConsole := start(machine)
+	if _, err := records.EndSessionWithReason(ctx, f.tenant, byConsole.ID, time.Now().UTC(), "ended_by_console"); err != nil {
+		t.Fatal(err)
+	}
+	call(f.tenant, byConsole.ID, device, GuestEndAlreadyEnded)
+	if rec := checkEnded(byConsole.ID, true); rec.EndReason != "ended_by_console" {
+		t.Fatalf("end_reason = %q, want the console's own ended_by_console kept", rec.EndReason)
+	}
 	concurrent := start(machine)
 	at := time.Now().UTC()
 	var wg sync.WaitGroup

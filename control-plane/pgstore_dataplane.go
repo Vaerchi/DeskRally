@@ -289,7 +289,7 @@ func (s *PgSessionRecordStore) ReapExpiredSessions(ctx context.Context, tenantID
 	var n int
 	err := withTenant(ctx, s.Pool, tenantID, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, `
-			UPDATE session_record SET ended_at = now()
+			UPDATE session_record SET ended_at = now(), end_reason = coalesce(end_reason, 'max_duration')
 			WHERE tenant_id = $1 AND ended_at IS NULL
 			  AND started_at < now() - make_interval(secs => $2)
 		`, tenantID, maxAge.Seconds())
@@ -312,7 +312,7 @@ func (s *PgSessionRecordStore) ReapExpiredGroupSessions(ctx context.Context, ten
 	var n int
 	err := withTenant(ctx, s.Pool, tenantID, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, `
-			UPDATE session_record SET ended_at = now()
+			UPDATE session_record SET ended_at = now(), end_reason = coalesce(end_reason, 'max_duration')
 			WHERE tenant_id = $1 AND group_id = $2 AND ended_at IS NULL
 			  AND started_at < now() - make_interval(secs => $3)
 		`, tenantID, groupID, maxAge.Seconds())
@@ -333,7 +333,7 @@ func (s *PgSessionRecordStore) EndSessionsForMachine(ctx context.Context, tenant
 	var n int
 	err := withTenant(ctx, s.Pool, tenantID, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, `
-			UPDATE session_record SET ended_at = now()
+			UPDATE session_record SET ended_at = now(), end_reason = coalesce(end_reason, 'machine_out_of_service')
 			WHERE tenant_id = $1 AND machine_id = $2 AND ended_at IS NULL
 		`, tenantID, machineID)
 		if err != nil {
@@ -366,12 +366,19 @@ func (s *PgSessionRecordStore) GetSession(ctx context.Context, tenantID, id stri
 // EndSession implements SessionRecordStore: stamp ended_at once (idempotent — an already-ended
 // session keeps its original end time), then return the updated joined record.
 func (s *PgSessionRecordStore) EndSession(ctx context.Context, tenantID, id string, at time.Time) (*SessionRecord, error) {
+	return s.EndSessionWithReason(ctx, tenantID, id, at, "")
+}
+
+// EndSessionWithReason implements SessionRecordStore: EndSession that also records WHY in end_reason
+// ("" = no reason). The reason is written only by the call that actually ends the row, never over an
+// existing one.
+func (s *PgSessionRecordStore) EndSessionWithReason(ctx context.Context, tenantID, id string, at time.Time, reason string) (*SessionRecord, error) {
 	var out *SessionRecord
 	err := withTenant(ctx, s.Pool, tenantID, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, `
-			UPDATE session_record SET ended_at = $2
+			UPDATE session_record SET ended_at = $2, end_reason = coalesce(end_reason, nullif($3, ''))
 			WHERE id = $1 AND ended_at IS NULL
-		`, id, at)
+		`, id, at, reason)
 		if err != nil {
 			return err
 		}
@@ -1036,7 +1043,7 @@ func (s *PgSessionRecordStore) EndOpenSessionWithAudit(ctx context.Context, tena
 		ended = false
 		var id string
 		err := tx.QueryRow(ctx, `
-			UPDATE session_record SET ended_at = $2
+			UPDATE session_record SET ended_at = $2, end_reason = coalesce(end_reason, 'access_revoked')
 			WHERE id = $1 AND ended_at IS NULL
 			RETURNING id::text
 		`, sessionID, at).Scan(&id)

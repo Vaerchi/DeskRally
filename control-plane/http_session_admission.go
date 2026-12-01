@@ -423,6 +423,6 @@ func writeStartAdmissionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrGroupTreeChanged): // the tree lock was held by a long hierarchy mutation
 		writeError(w, http.StatusConflict, ErrGroupTreeChanged.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, "could not start session")
+		writeStoreFailure(w, "session start", err, "could not start session")
 	}
 }

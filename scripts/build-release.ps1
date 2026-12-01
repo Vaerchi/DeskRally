@@ -469,7 +469,20 @@ function Get-CargoHome {
 
 # Release rustc flags, in CARGO_ENCODED_RUSTFLAGS form (0x1F-separated) so a cargo home with a space in it
 # stays one argument; plain RUSTFLAGS splits on spaces. Static CRT, plus the cargo-home remap above.
+# Refuse a nightly/dev rustc for a RELEASE build (1.3.47 review SEC-005). Some advisories are muted in
+# .cargo/audit.toml only because they need a nightly compiler to be reachable (RUSTSEC-2026-0620: curve25519-dalek
+# 4.1.x's AVX-512 backend). 'Stable' was a convention; this makes it a check, on the same rustc cargo will run
+# (rustup honours RUSTUP_TOOLCHAIN and directory overrides for both).
+function Assert-StableRustc {
+    $v = (& rustc -V 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "rustc -V failed: $v" }
+    if ($v -match 'nightly|-dev') {
+        throw "release builds need a STABLE rustc, got '$v'. .cargo/audit.toml mutes advisories that only a nightly compiler can reach; switch with 'rustup default stable' (and unset RUSTUP_TOOLCHAIN)."
+    }
+}
+
 function Get-ReleaseEncodedRustflags {
+    Assert-StableRustc
     $sep = [char]0x1F
     return ('-C' + $sep + 'target-feature=+crt-static' + $sep + '--remap-path-prefix=' + (Get-CargoHome) + '=/cargo')
 }
@@ -615,7 +628,9 @@ function Assert-InstallerCoversTemplate {
     # allow_cli_recording (the local recording broker's opt-in) and canvas_capture (the docs/52 GDI
     # escape hatch) are deliberately hand-edited only: a security opt-in and a diagnostic switch are
     # not install knobs. Both are listed in the template so they are documented.
-    $exempt = @('device_id', 'tenant_id', 'identity_path', 'allow_cli_recording', 'canvas_capture')
+    # input_request_v1 (docs/73 request input control) is a feature flag, on by default since 1.3.43: an
+    # operator turns it off by hand; an install must never pin it.
+    $exempt = @('device_id', 'tenant_id', 'identity_path', 'allow_cli_recording', 'canvas_capture', 'input_request_v1')
     $tmpl = [System.IO.File]::ReadAllText($TemplatePath).TrimStart([char]0xFEFF) | ConvertFrom-Json
     # @() so a single remaining key is still an array (StrictMode has no .Count on a bare string).
     $required = @($tmpl.PSObject.Properties.Name | Where-Object { $exempt -notcontains $_ } | Sort-Object)
@@ -692,6 +707,23 @@ function Assert-InstallerRefusesMeaninglessValues {
                "C:\rmt-agent\config.json is untouched).")
     }
     Ok ("install-agent.ps1 refuses meaningless required values, before actuating ({0} cases)" -f $cases.Count)
+}
+
+# Fail the build if a legacy-default refusal (-MaxSessionSecs 14400, -MaxBitrateBps 3000000) could run AFTER the
+# existing service is stopped or deleted (1.3.47 review SEC-004). Checked STATICALLY, by position in the text:
+# an executed case would need otherwise-valid arguments, and a regression would then run a full install on the
+# build machine (the operator's desktop) - the one thing a build must never do.
+function Assert-LegacyRefusalsPrecedeServiceTeardown {
+    param([string]$InstallerPath)
+    $text = [System.IO.File]::ReadAllText($InstallerPath)
+    $stop = $text.IndexOf('Stop-Service RmtAgent')
+    if ($stop -lt 0) { throw "Assert-LegacyRefusalsPrecedeServiceTeardown: no 'Stop-Service RmtAgent' in $InstallerPath" }
+    foreach ($needle in @('-MaxSessionSecs 14400 is the legacy installer default', '-MaxBitrateBps 3000000 is the legacy installer default')) {
+        $at = $text.IndexOf($needle)
+        if ($at -lt 0) { throw "install-agent.ps1 no longer refuses the legacy value ('$needle'): the agent reads it as the default, so writing it is never what the caller meant." }
+        if ($at -gt $stop) { throw "install-agent.ps1 refuses '$needle' only AFTER it stops the RmtAgent service: a refused install would leave the machine without its agent. Move the refusal above the service teardown." }
+    }
+    Ok "install-agent.ps1 refuses both legacy defaults before touching the service"
 }
 
 # Fail the build if a shipped .ps1 does not parse. It is about to be run, elevated, on a machine
@@ -1439,10 +1471,11 @@ $configTemplate = @'
   "update_signer_pubkey": "",
   "require_session_policy": false,
   "identity_path": "",
-  "max_session_secs": 14400,
+  "max_session_secs": null,
   "clipboard": "bidirectional",
   "allow_cli_recording": false,
   "canvas_capture": null,
+  "input_request_v1": true,
   "quality": {
     "max_fps": 60,
     "adaptive": true
@@ -1613,8 +1646,10 @@ $installAgent = @'
     An administrator's off switch, per direction. Composes with -- never overrides -- the session's
     view-only state, which refuses both directions regardless of what is set here.
 .PARAMETER MaxSessionSecs
-    Longest a single remote-control session may run. Default 14400 (4 hours). A resource bound, not
-    an authorization one.
+    Longest a single remote-control session may run, in seconds. Omit it (the default) to write no
+    value and use the agent's own default (12 hours since agent 1.3.46). A resource bound, not an
+    authorization one. The value 14400 is refused, because agents from 1.3.47 read it as the
+    pre-1.3.47 installer default and not as a limit; pass e.g. 14460 for about 4 hours.
 .PARAMETER MaxBitrateBps
     An administrator's HARD bitrate cap: the most a technician may ask this agent to spend on the
     customer's uplink, applied even to a multi-display picture. Omit it (the default) to write no cap:
@@ -1640,7 +1675,7 @@ param(
     [switch]$RequireSessionPolicy,
     [ValidateSet("bidirectional","to_technician","to_guest","disabled")]
     [string]$Clipboard = "bidirectional",
-    [ValidateRange(60, 604800)][int]$MaxSessionSecs = 14400,
+    [ValidateRange(60, 604800)][int]$MaxSessionSecs,
     [ValidateRange(100000, 100000000)][int]$MaxBitrateBps,
     [ValidateRange(1, 240)][int]$MaxFps = 60,
     [switch]$DisableAdaptive,
@@ -1661,7 +1696,7 @@ $ErrorActionPreference = "Stop"
 # the binder's own validation, which does not depend on where the answer came from.)
 #
 # The all-nulls config that took a machine down did NOT come from here. This script ALWAYS writes
-# transfer_dir, max_session_secs and quality with non-null defaults, and writes the two pubkeys as
+# transfer_dir and quality with non-null defaults (max_session_secs only on request since 1.3.47), and writes the two pubkeys as
 # "" rather than null -- four fingerprints the broken file fails. That file is a Rust
 # HelperConfig::default() serialization, and the writer was the agent crate's own unit suite minting
 # a device_id into the hardcoded production path. Fixed at the source, in config.rs save_to.
@@ -1696,6 +1731,9 @@ if (-not $Unmanaged) {
 }
 # Refused HERE, before the existing service is stopped or deleted (Codex 1.3.25 review): a refusal
 # later in the script would leave an upgraded machine with no service.
+if ($PSBoundParameters.ContainsKey('MaxSessionSecs') -and $MaxSessionSecs -eq 14400) {
+    throw "-MaxSessionSecs 14400 is the legacy installer default, and agents from 1.3.47 read it as 'use the agent default' (12 h). Omit -MaxSessionSecs for the default, or pass another value (for example 14460) for a limit near 4 hours."
+}
 if ($PSBoundParameters.ContainsKey('MaxBitrateBps') -and $MaxBitrateBps -eq 3000000) {
     throw "-MaxBitrateBps 3000000 is the legacy installer default, and the agent reads it as 'no cap'. Omit -MaxBitrateBps for no cap, or pass another value (for example 2900000) for a hard cap."
 }
@@ -1858,7 +1896,6 @@ $cfg = [ordered]@{
     update_signer_pubkey   = $UpdateSignerPubkey
     require_session_policy = [bool]$RequireSessionPolicy
     clipboard              = $Clipboard
-    max_session_secs       = $MaxSessionSecs
     quality                = [ordered]@{
         max_fps         = $MaxFps
         adaptive        = (-not $DisableAdaptive)
@@ -1868,6 +1905,11 @@ $cfg = [ordered]@{
 # value is an administrator's hard cap. Through 1.3.24 this script wrote 3000000 on every machine,
 # which capped the whole fleet at 3 Mbps. The agent now reads exactly 3000000 as that legacy default
 # (LEGACY_INSTALLER_BITRATE_BPS), so this script refuses that value and writes the key only on request.
+# max_session_secs, like max_bitrate_bps, is written only on request: until 1.3.47 this script wrote 14400
+# on every machine, which pinned the fleet at 4 h after agent 1.3.46 raised the default to 12 h.
+if ($PSBoundParameters.ContainsKey('MaxSessionSecs')) {
+    $cfg["max_session_secs"] = $MaxSessionSecs
+}
 if ($PSBoundParameters.ContainsKey('MaxBitrateBps')) {
     # Exactly 3000000 was already refused before the service was touched.
     $cfg.quality['max_bitrate_bps'] = $MaxBitrateBps
@@ -1887,6 +1929,15 @@ foreach ($keep in "device_id","tenant_id") {
     if (-not [string]::IsNullOrWhiteSpace($v)) {
         $cfg[$keep] = $v
         Write-Host "preserving already-enrolled $keep=$v" -ForegroundColor Yellow
+    }
+}
+# The hand-edited-only keys (no installer parameter can set them; see Assert-InstallerCoversTemplate's
+# exemptions) survive a re-install: rewriting config.json silently undid an operator's off switch, e.g.
+# "input_request_v1": false (1.3.47 review SEC-003). Carried over exactly as they were, only when present.
+foreach ($keep in "input_request_v1", "allow_cli_recording", "canvas_capture") {
+    if ($existing -and ($existing.PSObject.Properties.Name -contains $keep) -and $null -ne $existing.$keep) {
+        $cfg[$keep] = $existing.$keep
+        Write-Host ("preserving hand-edited {0}={1}" -f $keep, ($existing.$keep | ConvertTo-Json -Compress -Depth 5)) -ForegroundColor Yellow
     }
 }
 $json = $cfg | ConvertTo-Json -Depth 5
@@ -1986,6 +2037,7 @@ Assert-InstallerCoversTemplate `
     -TemplatePath  (Join-Path $AgentDist 'config.template.json') `
     -InstallerPath (Join-Path $AgentDist 'install-agent.ps1')
 Assert-InstallerRefusesMeaninglessValues (Join-Path $AgentDist 'install-agent.ps1')
+Assert-LegacyRefusalsPrecedeServiceTeardown (Join-Path $AgentDist 'install-agent.ps1')
 
 # M3: the installer must delegate identity to the agent's `enroll` subcommand and must never accept
 # or write a caller-supplied device_id (a device id is what a session ticket authorizes).

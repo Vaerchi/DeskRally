@@ -95,12 +95,12 @@ func (s *PgGuestEndStore) EndSessionForDevice(ctx context.Context, tenantID, ses
 		// A competing UPDATE waits and rechecks ended_at. This subsequent READ COMMITTED
 		// statement sees its committed end; no timestamp comparison can attribute it to us.
 		var endedAt *time.Time
-		var device *string
+		var device, endReason *string
 		err = tx.QueryRow(ctx, `
-			SELECT s.ended_at, m.device_id::text
+			SELECT s.ended_at, m.device_id::text, s.end_reason
 			FROM session_record s LEFT JOIN machine m ON m.id = s.machine_id
 			WHERE s.tenant_id = $1 AND s.id = $2
-		`, tenantID, sessionID).Scan(&endedAt, &device)
+		`, tenantID, sessionID).Scan(&endedAt, &device, &endReason)
 		if errors.Is(err, pgx.ErrNoRows) {
 			outcome = GuestEndNotFound
 			return nil
@@ -117,6 +117,17 @@ func (s *PgGuestEndStore) EndSessionForDevice(ctx context.Context, tenantID, ses
 		// that as already_ended — the agent would stop retrying an end that never happened.
 		if endedAt == nil {
 			return fmt.Errorf("guest end: session %s is open for device %s but was not ended", sessionID, deviceID)
+		}
+		// Already ended by another path (the console's end, a reaper) a moment before this report, which
+		// recorded no reason: the agent knows why the session actually ended, so fill a still-empty reason
+		// (11-30: b78cf389 ended 140 ms before its report and kept a NULL reason). Never overwrites one, and
+		// only touches the row when the read saw no reason: an UPDATE that matches nothing still waits on a
+		// concurrent row lock, and the late report must not lengthen lock chains for nothing.
+		if endReason == nil {
+			if _, err := tx.Exec(ctx, `UPDATE session_record SET end_reason = $3
+			WHERE tenant_id = $1 AND id = $2 AND end_reason IS NULL`, tenantID, sessionID, string(reason)); err != nil {
+				return err
+			}
 		}
 		outcome = GuestEndAlreadyEnded
 		return nil

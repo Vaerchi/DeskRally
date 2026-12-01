@@ -338,6 +338,12 @@ func TestTransferExpireStale(t *testing.T) {
 // and S1's row (offer, accept, cancel, the agent's end report, an ordinary start) concurrently. A lock-order
 // inversion shows as a Postgres deadlock (40P01), which the handlers map to a 5xx, so any 5xx fails the test.
 func TestPgTransferLockOrderUnderLoad(t *testing.T) {
+	// This test hunts lock-ORDER inversions, which Postgres reports at once as a deadlock (40P01). The
+	// production admission-lock wait (3 s, fail-closed) also expires on a merely SLOW box, which made this
+	// test fail ~1% of runs with 55P03 on the build box (12-01: 158/160 before and 108/110 after the end_reason
+	// change) without any inversion. Give the waits room here so only a real ordering fault fails it.
+	defer func(prev time.Duration) { sessionStartLockWait = prev }(sessionStartLockWait)
+	sessionStartLockWait = 60 * time.Second
 	h := newPgTransferHarness(t)
 	const rounds = 8
 	var bad sync.Map

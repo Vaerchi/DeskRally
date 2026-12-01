@@ -529,7 +529,7 @@ func (s *Server) handleAcceptHelpRequest(w http.ResponseWriter, r *http.Request)
 		if !re.Changed {
 			return
 		}
-		if _, err := s.SessionRecords.EndSession(ctx, p.TenantID, rec.ID, time.Now().UTC()); err != nil {
+		if _, err := s.SessionRecords.EndSessionWithReason(ctx, p.TenantID, rec.ID, time.Now().UTC(), "start_failed"); err != nil {
 			log.Printf("help accept: session %s: could not close failed start: %v", rec.ID, err)
 		}
 		s.dispatchHelpEvents(p.TenantID, &re.HelpResult)

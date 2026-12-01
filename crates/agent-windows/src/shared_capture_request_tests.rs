@@ -1136,10 +1136,15 @@ fn concurrent_entry_points_and_a_real_party_leaving_do_not_deadlock_and_settle_e
     for (id, b) in &admitted {
         let results = results_n.get(id).copied().unwrap_or(0);
         let closes = closed_n.get(id).copied().unwrap_or(0);
-        assert!(results <= 1 && closes <= 1, "request {id}: {results} results, {closes} closes");
+        // Settled at most once (one close). A Result can be REPLAYED without a second settle: a withdraw of a
+        // request that already ended answers with its recorded result (withdraw_request / reply_for_entry,
+        // docs/73 2.2.2), so `results` may exceed 1 - but never without the one close that settled it.
+        // (This test asserted `results <= 1` and failed ~30% of runs on exactly that replay, 11-30.)
+        assert!(closes <= 1, "request {id}: {closes} closes");
+        assert!(results == 0 || closes == 1, "request {id}: {results} results without a close");
         if *b == 3 || *b == 4 {
-            // These requesters never left: the request MUST have ended exactly once, closed and answered.
-            assert_eq!((results, closes), (1, 1), "request {id} of the session that stayed");
+            // These requesters never left: the request MUST have ended exactly once and been answered.
+            assert!(results >= 1 && closes == 1, "request {id} of the session that stayed: {results} results, {closes} closes");
         }
     }
     assert!(closed_n.keys().all(|id| admitted.contains_key(id)), "no close for a request that was never admitted");

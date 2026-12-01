@@ -212,6 +212,11 @@ func (s *flakySessionRecords) EndSession(ctx context.Context, tenantID, id strin
 	return s.SessionRecordStore.EndSession(ctx, tenantID, id, at)
 }
 
+func (s *flakySessionRecords) EndSessionWithReason(ctx context.Context, tenantID, id string, at time.Time, reason string) (*SessionRecord, error) {
+	s.ended++
+	return s.SessionRecordStore.EndSessionWithReason(ctx, tenantID, id, at, reason)
+}
+
 type flakyMachines struct {
 	MachineStore
 	fail bool

@@ -303,7 +303,7 @@ func (s *Server) handleOfferTransfer(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrTransferReleasing):
 		writeError(w, http.StatusConflict, "a transfer of this session is already in progress")
 	case err != nil:
-		writeError(w, http.StatusInternalServerError, "could not create the transfer offer")
+		writeStoreFailure(w, "session transfer offer", err, "could not create the transfer offer")
 	default:
 		writeJSON(w, http.StatusCreated, map[string]any{"transfer": s.transferView(r.Context(), p.TenantID, t)})
 	}
@@ -386,7 +386,7 @@ func (s *Server) handleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrTransferNotPending):
 		transferStatusRefusal(w, t)
 	case err != nil:
-		writeError(w, http.StatusInternalServerError, "could not cancel the transfer offer")
+		writeStoreFailure(w, "session transfer cancel", err, "could not cancel the transfer offer")
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"transfer": s.transferView(r.Context(), p.TenantID, t)})
 	}
@@ -543,7 +543,7 @@ func (s *Server) handleAcceptTransfer(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrTransferNotPending):
 		transferStatusRefusal(w, t)
 	case err != nil:
-		writeError(w, http.StatusInternalServerError, "could not accept the transfer")
+		writeStoreFailure(w, "session transfer accept", err, "could not accept the transfer")
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"transfer": s.transferView(r.Context(), p.TenantID, t)})
 	}

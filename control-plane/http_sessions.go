@@ -273,7 +273,7 @@ func (s *Server) handleStartSession(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if !startDelivered {
 			ctx, cancel := compensationContext(r)
-			_, err := s.SessionRecords.EndSession(ctx, p.TenantID, rec.ID, time.Now().UTC())
+			_, err := s.SessionRecords.EndSessionWithReason(ctx, p.TenantID, rec.ID, time.Now().UTC(), "start_failed")
 			cancel()
 			if err != nil {
 				log.Printf("session %s: could not close failed start: %v", rec.ID, err)
@@ -319,7 +319,7 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request) {
 		writeDenied(w, err)
 		return
 	}
-	ended, err := s.SessionRecords.EndSession(r.Context(), p.TenantID, rec.ID, time.Now())
+	ended, err := s.SessionRecords.EndSessionWithReason(r.Context(), p.TenantID, rec.ID, time.Now(), "ended_by_console")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not end session")
 		return

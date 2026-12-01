@@ -104,7 +104,7 @@ func (s *Server) handleRenewSessionPolicy(w http.ResponseWriter, r *http.Request
 		// only after the holder check, so an unauthorized caller can never trigger the write.
 		if refusal.Expired {
 			rec := held.Rec
-			if _, endErr := s.SessionRecords.EndSession(r.Context(), p.TenantID, rec.ID, time.Now().UTC()); endErr != nil {
+			if _, endErr := s.SessionRecords.EndSessionWithReason(r.Context(), p.TenantID, rec.ID, time.Now().UTC(), "max_duration"); endErr != nil {
 				writeError(w, http.StatusInternalServerError, "could not end expired session")
 				return
 			}

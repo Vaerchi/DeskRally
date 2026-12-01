@@ -266,6 +266,9 @@ type SessionRecordStore interface {
 	// EndSession stamps ended_at on an active session (idempotent: an already-ended session
 	// keeps its original end time). Returns the updated record, or ErrSessionRecordNotFound.
 	EndSession(ctx context.Context, tenantID, id string, at time.Time) (*SessionRecord, error)
+	// EndSessionWithReason is EndSession that also records why in end_reason ("" = none), only when this
+	// call is the one that ends the session and no reason is recorded yet.
+	EndSessionWithReason(ctx context.Context, tenantID, id string, at time.Time, reason string) (*SessionRecord, error)
 	// SetSessionNote overwrites the session's free-text note (docs/01 §7) and returns the updated
 	// record, or ErrSessionRecordNotFound. The caller validates/normalizes the note first.
 	SetSessionNote(ctx context.Context, tenantID, id, note string) (*SessionRecord, error)
@@ -463,6 +466,9 @@ func (s *InMemorySessionRecordStore) ReapExpiredSessions(_ context.Context, tena
 		if r.TenantID == tenantID && r.EndedAt == nil && r.StartedAt.Before(cutoff) {
 			end := now
 			r.EndedAt = &end
+			if r.EndReason == "" {
+				r.EndReason = "max_duration"
+			}
 			n++
 		}
 	}
@@ -483,6 +489,9 @@ func (s *InMemorySessionRecordStore) ReapExpiredGroupSessions(_ context.Context,
 		if r.TenantID == tenantID && r.MachineGroupID == groupID && r.EndedAt == nil && r.StartedAt.Before(cutoff) {
 			end := now
 			r.EndedAt = &end
+			if r.EndReason == "" {
+				r.EndReason = "max_duration"
+			}
 			n++
 		}
 	}
@@ -499,6 +508,9 @@ func (s *InMemorySessionRecordStore) EndSessionsForMachine(_ context.Context, te
 		if r.TenantID == tenantID && r.MachineID == machineID && r.EndedAt == nil {
 			end := now
 			r.EndedAt = &end
+			if r.EndReason == "" {
+				r.EndReason = "machine_out_of_service"
+			}
 			n++
 		}
 	}
@@ -535,7 +547,12 @@ func (s *InMemorySessionRecordStore) GetSession(_ context.Context, tenantID, id 
 }
 
 // EndSession implements SessionRecordStore.
-func (s *InMemorySessionRecordStore) EndSession(_ context.Context, tenantID, id string, at time.Time) (*SessionRecord, error) {
+func (s *InMemorySessionRecordStore) EndSession(ctx context.Context, tenantID, id string, at time.Time) (*SessionRecord, error) {
+	return s.EndSessionWithReason(ctx, tenantID, id, at, "")
+}
+
+// EndSessionWithReason implements SessionRecordStore.
+func (s *InMemorySessionRecordStore) EndSessionWithReason(_ context.Context, tenantID, id string, at time.Time, reason string) (*SessionRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.records[sessionRecordKey(tenantID, id)]
@@ -545,6 +562,9 @@ func (s *InMemorySessionRecordStore) EndSession(_ context.Context, tenantID, id 
 	if r.EndedAt == nil {
 		end := at
 		r.EndedAt = &end
+		if r.EndReason == "" {
+			r.EndReason = reason
+		}
 	}
 	cp := *r
 	return &cp, nil

@@ -110,6 +110,14 @@ fn fresh_config(data: &str) -> Result<HelperConfig, i32> {
     {
         return Err(INVALID);
     }
+    // 1.3.47 review SEC-002: the agent reads these two exact values as the OLD script installer's defaults
+    // ("no choice made"), so a provisioning file that names them would silently get the agent default instead.
+    // Refused at FIRST install only, as install-agent.ps1 refuses them; an upgrade keeps an existing config.
+    if cfg.max_session_secs == Some(crate::host::LEGACY_INSTALLER_MAX_SESSION_SECS)
+        || cfg.quality.as_ref().and_then(|q| q.max_bitrate_bps) == Some(crate::host::LEGACY_INSTALLER_BITRATE_BPS)
+    {
+        return Err(INVALID);
+    }
     Ok(cfg)
 }
 
@@ -299,6 +307,19 @@ mod tests {
             v[key] = "attacker".into();
             assert_eq!(fresh_config(&v.to_string()).unwrap_err(), INVALID);
         }
+    }
+    #[test]
+    fn msi_fresh_config_refuses_the_legacy_installer_defaults() {
+        let mut v = input();
+        v["max_session_secs"] = 14_400.into();
+        assert_eq!(fresh_config(&v.to_string()).unwrap_err(), INVALID, "14400 reads as 'no choice'");
+        v["max_session_secs"] = 14_460.into();
+        assert!(fresh_config(&v.to_string()).is_ok(), "a deliberate ~4 h is accepted");
+        let mut v = input();
+        v["quality"] = serde_json::json!({"max_bitrate_bps": 3_000_000});
+        assert_eq!(fresh_config(&v.to_string()).unwrap_err(), INVALID, "3000000 reads as 'no cap'");
+        v["quality"] = serde_json::json!({"max_bitrate_bps": 2_900_000});
+        assert!(fresh_config(&v.to_string()).is_ok());
     }
     #[test]
     fn msi_preserves_requested_settings_and_requires_secure_endpoints() {

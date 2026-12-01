@@ -105,6 +105,23 @@ const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:8080/ws";
 /// idle timeout configured by default (tenant default_max_idle_seconds = 0) this is the only bound
 /// on a forgotten console. Configurable per machine via `max_session_secs`.
 const DEFAULT_STREAM_MAX_RUN: Duration = Duration::from_secs(12 * 60 * 60);
+/// The value every scripted install wrote into config.json until 1.3.47 (build-release.ps1's template and
+/// `-MaxSessionSecs` default). It pinned every such machine at 4 h after 1.3.46 raised the default to 12 h
+/// (the operator's desktop, 11-30). Like [`LEGACY_INSTALLER_BITRATE_BPS`], exactly this value is read as
+/// "no choice made"; the installer now refuses it and writes the key only on request.
+pub const LEGACY_INSTALLER_MAX_SESSION_SECS: u64 = 14_400;
+
+/// The session length bound from config: absent, below the 60 s minimum (a mistake, not obeyed: sessions
+/// dying seconds after connecting would look like a broken agent) or the legacy installer value ->
+/// [`DEFAULT_STREAM_MAX_RUN`].
+pub(crate) fn session_limit_from_config(max_session_secs: Option<u64>) -> Duration {
+    match max_session_secs {
+        Some(LEGACY_INSTALLER_MAX_SESSION_SECS) | None => DEFAULT_STREAM_MAX_RUN,
+        Some(s) if s >= 60 => Duration::from_secs(s),
+        Some(_) => DEFAULT_STREAM_MAX_RUN,
+    }
+}
+
 /// How long before `max_session` the console is warned that the limit will end the session.
 const SESSION_LIMIT_WARNING: Duration = Duration::from_secs(10 * 60);
 
@@ -11688,17 +11705,18 @@ fn run_helper_stream(signaling_url: String, cfg: &mut crate::config::HelperConfi
     // Session length bound. A sub-minute value is treated as a mistake rather than obeyed: it would
     // make the agent look broken (sessions dying seconds after connecting) in a way that is very
     // hard to attribute to a config typo.
-    let max_session = match cfg.max_session_secs {
-        Some(s) if s >= 60 => Duration::from_secs(s),
-        Some(s) => {
-            log_line(false, &format!(
-                "helper: max_session_secs={s} is below the 60s minimum; using the {}h default",
-                DEFAULT_STREAM_MAX_RUN.as_secs() / 3600
-            ));
-            DEFAULT_STREAM_MAX_RUN
-        }
-        None => DEFAULT_STREAM_MAX_RUN,
-    };
+    let max_session = session_limit_from_config(cfg.max_session_secs);
+    match cfg.max_session_secs {
+        Some(LEGACY_INSTALLER_MAX_SESSION_SECS) => log_line(false, &format!(
+            "helper: max_session_secs=14400 is the pre-1.3.47 installer default, not a choice; using the {}h default (set another value, e.g. 14460, to keep a 4 h limit)",
+            DEFAULT_STREAM_MAX_RUN.as_secs() / 3600
+        )),
+        Some(s) if s < 60 => log_line(false, &format!(
+            "helper: max_session_secs={s} is below the 60s minimum; using the {}h default",
+            DEFAULT_STREAM_MAX_RUN.as_secs() / 3600
+        )),
+        _ => {}
+    }
     log_line(false, &format!("helper: session limit {}s", max_session.as_secs()));
     log_line(
         false,
@@ -12334,6 +12352,12 @@ mod session_end_report_order_tests {
         assert_eq!(super::session_limit_warning_after(Duration::from_secs(19 * 60)), None, "too short to warn");
         assert_eq!(super::session_limit_warning_after(Duration::from_secs(60)), None);
         // SEC-401: an "unlimited" configured limit yields an instant the clock cannot hold -> no warning, never a panic.
+        // The legacy installer value is read as no choice; any other explicit value is obeyed.
+        assert_eq!(super::session_limit_from_config(Some(14_400)), h(12));
+        assert_eq!(super::session_limit_from_config(Some(14_460)), Duration::from_secs(14_460));
+        assert_eq!(super::session_limit_from_config(None), h(12));
+        assert_eq!(super::session_limit_from_config(Some(59)), h(12));
+        assert_eq!(super::session_limit_from_config(Some(60)), Duration::from_secs(60));
         let huge = super::session_limit_warning_after(Duration::from_secs(u64::MAX)).expect("long enough to warn");
         assert!(std::time::Instant::now().checked_add(huge).is_none());
         assert_eq!(super::DEFAULT_STREAM_MAX_RUN, h(12), "the default limit (raised from 4 h 2026-11-29)");
