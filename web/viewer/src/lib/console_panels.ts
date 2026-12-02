@@ -703,6 +703,19 @@ export function writeSupportPref(storage: Pick<Storage, "setItem"> | null, key: 
   } catch { /* a preference is optional */ }
 }
 
+/**
+ * docs/80: the alert for a state change of the session THIS tab started, or null. Only the two moments a technician
+ * waiting in another window needs: they opened the support client, and they approved.
+ */
+export function supportJoinAlert(prev: AttendedState | null, next: AttendedState, autoConnect: boolean): string | null {
+  if (prev === next) return null;
+  if (next === "redeemed" && prev === "pending") return "They opened the support client and are looking at the approval prompt.";
+  if (next === "consented" && (prev === "pending" || prev === "redeemed")) {
+    return autoConnect ? "They approved — connecting you now." : "They approved — you can connect.";
+  }
+  return null;
+}
+
 /** One-line technician guidance per state, shown beside the badge. */
 export function attendedStateHint(state: AttendedState): string {
   switch (state) {

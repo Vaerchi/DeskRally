@@ -41,8 +41,10 @@ import {
   readSupportPrefs,
   shouldAutoConnect,
   startAttendedFlow,
+  supportJoinAlert,
   writeSupportPref,
 } from "../lib/console_panels";
+import { alertIfAway, requestAttentionPermission } from "../lib/attention";
 
 export interface AttendedPanelProps {
   api: ConsoleApi;
@@ -150,6 +152,8 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
   }, [api]);
 
   const handleStart = useCallback(async () => {
+    // docs/80: a click is the moment the browser lets us ask; "someone joined" alerts need it later.
+    requestAttentionPermission();
     const generation = epoch.current; revision.current++;
     copyRequest.current++; setCopyFeedback(null);
     setBusy(true);
@@ -216,6 +220,18 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
     setSession(outcome.connected.session);
     onConnect(outcome.connected);
   }, [api, session, onConnect, onOpenInApp]);
+
+  // docs/80: tell a technician who is in another window that the person opened the client / approved. Only for
+  // this tab's own new session, and only on a real transition (the previous state is remembered per session).
+  const lastStateRef = useRef<{ id: string; state: AttendedSessionRecord["state"] } | null>(null);
+  useEffect(() => {
+    if (!session) return;
+    const prev = lastStateRef.current?.id === session.id ? lastStateRef.current.state : null;
+    lastStateRef.current = { id: session.id, state: session.state };
+    if (session.id !== created?.session.id) return;
+    const message = supportJoinAlert(prev, session.state, autoConnect);
+    if (message) alertIfAway(message);
+  }, [session, created, autoConnect]);
 
   // docs/80 D2: connect by itself when the person approves this tab's own new session.
   useEffect(() => {

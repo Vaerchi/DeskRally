@@ -2008,6 +2008,18 @@ describe("support sessions (docs/80)", () => {
     expect(defaultSupportGroup([{ id: "only" }], "gone")).toBe("only");
   });
 
+  it("alerts only when they open the client and when they approve", async () => {
+    const { supportJoinAlert } = await import("./console_panels");
+    expect(supportJoinAlert("pending", "redeemed", true)).toMatch(/opened the support client/);
+    expect(supportJoinAlert("redeemed", "consented", true)).toMatch(/connecting you now/);
+    expect(supportJoinAlert("redeemed", "consented", false)).toMatch(/you can connect/);
+    expect(supportJoinAlert("pending", "consented", false)).toMatch(/approved/); // a missed poll still alerts once
+    expect(supportJoinAlert("consented", "consented", true)).toBeNull();
+    expect(supportJoinAlert("consented", "active", true)).toBeNull();
+    expect(supportJoinAlert("redeemed", "declined", true)).toBeNull();
+    expect(supportJoinAlert(null, "consented", true)).toBeNull(); // a session picked from the list, first sight
+  });
+
   it("reads and writes the browser preferences, with defaults when storage is missing or throws", async () => {
     const { readSupportPrefs, writeSupportPref } = await import("./console_panels");
     const map = new Map<string, string>();
