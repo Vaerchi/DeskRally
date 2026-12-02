@@ -655,15 +655,63 @@ export function attendedPollDone(state: AttendedState): boolean {
   return state === "declined" || state === "ended" || state === "expired";
 }
 
+/**
+ * docs/80 D2: connect by itself as soon as THIS tab's own new session is approved. Never for a session picked
+ * from the shared list (two technicians watching one list must not race into the same session), never twice
+ * for one session, and never while a connect is already running.
+ */
+export function shouldAutoConnect(opts: {
+  enabled: boolean;
+  session: { id: string; state: AttendedState } | null;
+  createdHereId: string | null;
+  alreadyTriedId: string | null;
+  connecting: boolean;
+}): boolean {
+  const { enabled, session, createdHereId, alreadyTriedId, connecting } = opts;
+  return enabled && !connecting && !!session && session.state === "consented"
+    && session.id === createdHereId && alreadyTriedId !== session.id;
+}
+
+/**
+ * docs/80 D3: the group a new support session starts in - the one last used in this browser while it is still
+ * offered, else the only group, else none (the technician picks; a group is never invented).
+ */
+export function defaultSupportGroup(groups: ReadonlyArray<{ id: string }>, lastUsed: string | null): string {
+  if (lastUsed && groups.some((g) => g.id === lastUsed)) return lastUsed;
+  return groups.length === 1 ? groups[0].id : "";
+}
+
+const SUPPORT_AUTO_CONNECT_KEY = "deskrally.support.autoConnect";
+const SUPPORT_LAST_GROUP_KEY = "deskrally.support.lastGroup";
+
+/** Per-browser Support preferences. Storage can be absent or throw (private mode); defaults then apply. */
+export function readSupportPrefs(storage: Pick<Storage, "getItem"> | null): { autoConnect: boolean; lastGroup: string | null } {
+  try {
+    return {
+      autoConnect: storage?.getItem(SUPPORT_AUTO_CONNECT_KEY) !== "0",
+      lastGroup: storage?.getItem(SUPPORT_LAST_GROUP_KEY) || null,
+    };
+  } catch {
+    return { autoConnect: true, lastGroup: null };
+  }
+}
+
+export function writeSupportPref(storage: Pick<Storage, "setItem"> | null, key: "autoConnect" | "lastGroup", value: string | boolean): void {
+  try {
+    storage?.setItem(key === "autoConnect" ? SUPPORT_AUTO_CONNECT_KEY : SUPPORT_LAST_GROUP_KEY,
+      typeof value === "boolean" ? (value ? "1" : "0") : value);
+  } catch { /* a preference is optional */ }
+}
+
 /** One-line technician guidance per state, shown beside the badge. */
 export function attendedStateHint(state: AttendedState): string {
   switch (state) {
     case "pending":
-      return "Share the code or join link with the user.";
+      return "Waiting for them to open the link and run the support client.";
     case "redeemed":
-      return "The user is looking at the consent prompt…";
+      return "They are looking at the approval prompt…";
     case "consented":
-      return "Consent granted — you can connect.";
+      return "They approved — you can connect.";
     case "active":
       return "Session active.";
     case "declined":

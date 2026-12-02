@@ -627,6 +627,10 @@ export interface ViewerProps {
    * client…"), from `App`. `undefined` ⇒ nothing to show.
    */
   endSessionStatus?: string;
+  /** docs/80 D6: the agent reports the window in front runs as administrator, out of reach of our input. */
+  foregroundElevated?: boolean;
+  /** The same action as the Session menu's "Request admin rights"; undefined when it cannot be asked now. */
+  onRequestAdminRights?: () => void;
   /** Human label for the machine being controlled. */
   machineName?: string;
   /**
@@ -800,6 +804,8 @@ export function Viewer({
   browseUploads,
   transferDirPath,
   endSessionStatus,
+  foregroundElevated,
+  onRequestAdminRights,
   machineName = "unknown-agent",
   machineAlias,
   onDisconnect,
@@ -3211,6 +3217,16 @@ export function Viewer({
         {toolStatus && (
           <span className="viewer__reboot-status" data-testid="viewer-tool-status">
             {toolStatus}
+          </span>
+        )}
+        {foregroundElevated && (
+          <span className="viewer__reboot-status" data-testid="viewer-elevated-notice" role="status">
+            The window in front is running as administrator, so your clicks and keys can't reach it.
+            {onRequestAdminRights && (
+              <button type="button" className="panel__action" data-testid="viewer-elevated-request" onClick={onRequestAdminRights}>
+                Request admin rights
+              </button>
+            )}
           </span>
         )}
         {endSessionStatus && (

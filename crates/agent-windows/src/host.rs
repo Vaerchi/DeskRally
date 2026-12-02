@@ -5722,6 +5722,16 @@ pub async fn serve_session_with_ice(
     let mut request_sweep_tick = tokio::time::interval(Duration::from_secs(1));
     request_sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // docs/80 D6: an ATTENDED controlling host watches whether the window in front is elevated (UIPI
+    // would silently drop our input into it) and tells the console on change. `Some(own integrity)`
+    // arms the arm below; unattended hosts (no `admin_rights`), observers, and an unreadable own
+    // token never run it.
+    let elevated_watch_rid: Option<u32> =
+        if admin_rights.is_some() && !observer { crate::elevation_win::integrity_rid().ok() } else { None };
+    let mut elevated_tick = tokio::time::interval(Duration::from_secs(1));
+    elevated_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut foreground_elevated_sent = false;
+
     // Minimum frame cadence (see MIN_FRAME_INTERVAL). `last_sent_at` tracks when a frame last went to
     // the encoder — REAL or re-sent — so the cadence tick can tell when the browser is about to go
     // hungry and re-send the last frame to keep its video pipeline fed. `cadence_tick` fires even
@@ -8804,6 +8814,7 @@ pub async fn serve_session_with_ice(
                         | Ok(ControlMessage::InputControlRequested { .. })
                         | Ok(ControlMessage::InputControlRequestWithdrawn { .. })
                         | Ok(ControlMessage::AdminRightsAvailable { .. })
+                        | Ok(ControlMessage::ForegroundElevated { .. })
                         | Ok(ControlMessage::InputHandoffAvailable { .. })
                         | Ok(ControlMessage::InputControlChanged { .. })
                         | Ok(ControlMessage::AdminRightsResult { .. })
@@ -8862,6 +8873,26 @@ pub async fn serve_session_with_ice(
                     keep_awake.close();
                     input_open = false;
                     video_open = false;
+                }
+            },
+            // docs/80 D6: tell the console when the foreground window becomes (or stops being) out of
+            // reach for our input. Informational; sent only on change, only to a verified peer.
+            _ = elevated_tick.tick(), if elevated_watch_rid.is_some() => {
+                if let (Some(own), Some(rights)) = (elevated_watch_rid, &admin_rights) {
+                    // 1.3.48 review SEC-002: a view-only session sends no input, so nothing is blocked and
+                    // "Request admin rights" cannot help; report not-elevated (which also clears a shown notice).
+                    let now = !view_only && crate::admin_rights::report_elevated(
+                        crate::elevation_win::foreground_integrity_rid(),
+                        own,
+                        rights.is_granted(),
+                    );
+                    if now != foreground_elevated_sent && binding.open() {
+                        let payload = control::encode(&ControlMessage::ForegroundElevated { elevated: now });
+                        // Only remembered once sent, so a failed send is retried next tick.
+                        if transport.send_frame(Frame::new(ChannelId::Control, payload)).await.is_ok() {
+                            foreground_elevated_sent = now;
+                        }
+                    }
                 }
             },
             // docs/73: sweep the request timers once a second (see `request_sweep_tick`).

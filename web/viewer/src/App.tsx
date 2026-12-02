@@ -82,6 +82,7 @@ import {
   adminRightsAdvertised,
   adminRightsRequested,
   adminRightsResult,
+  adminRightsView,
   type AdminRightsModel,
 } from "./lib/admin_rights";
 import { InputControlBadge, InputHandoffControl } from "./components/InputHandoffControl";
@@ -575,6 +576,8 @@ export default function App() {
   // Remote support (end session): a transient status once the agent acks `SessionEnding`, cleared on
   // disconnect. Follows the ack (not the click), so "Removing client…" only shows once the agent agrees.
   const [endSessionStatus, setEndSessionStatus] = useState<string | undefined>(undefined);
+  // docs/80 D6: the agent says the window in front runs as administrator (input cannot reach it).
+  const [foregroundElevated, setForegroundElevated] = useState(false);
   // Multi-Tech: the number of CO-PARTICIPANTS (other technicians, self excluded) in the current
   // session, sourced from session_participants messages. 0 = no message received yet, or no
   // co-techs present. Shows a badge when > 0 (i.e. at least one peer is present).
@@ -998,6 +1001,7 @@ export default function App() {
       setRecordingPending(false);
       // Likewise a stale "ending session…" once we're disconnected.
       setEndSessionStatus(undefined);
+      setForegroundElevated(false);
       // File-browser state is per-session — the paths belong to the machine we just left.
       agentTransferDirRef.current = undefined;
       setAgentTransferDir(undefined);
@@ -1971,6 +1975,7 @@ export default function App() {
           // docs/53: an attended agent says once whether this session can ask for admin rights,
           // then reports each request.
           onAdminRightsAvailable: (available, reason) => setAdminRights((m) => adminRightsAdvertised(m, available, reason)),
+          onForegroundElevated: setForegroundElevated,
           onKeepAwakeState: (on) => {
             if (isCurrent()) dispatchKeepAwake({ type: "confirmed", on });
           },
@@ -2696,6 +2701,11 @@ export default function App() {
   useEffect(() => () => teardown(), [teardown]);
 
   const handleDisconnect = disconnectSession;
+  // docs/53 "Request admin rights": the Session menu control and the docs/80 D6 notice share this one action.
+  const requestAdminRights = () => {
+    setAdminRights((m) => adminRightsRequested(m));
+    controlRef.current?.requestAdminRights();
+  };
 
   // docs/78: inside the DeskRally Android app, tell the app while a session is live (it keeps itself running in the
   // background with a "session active" notification) and end the session when the app asks (its notification's End
@@ -3507,10 +3517,7 @@ export default function App() {
             {(canElevate || observing) && <SessionInvite device={session.device} allowControl={!observing} />}
             {/* docs/53: only an attended agent advertises this; the guest answers a dialog and UAC. */}
             <AdminRightsControl model={adminRights} observing={observing}
-              onRequest={() => {
-                setAdminRights((m) => adminRightsRequested(m));
-                controlRef.current?.requestAdminRights();
-              }} />
+              onRequest={requestAdminRights} />
             {/* docs/61: hand keyboard/mouse control to another technician on this machine (or take it when
                 its owner left). Only on the agent's affirmative capability; never for an observer. */}
             {/* A view-only session (policy floor, toggle, lost indicator) cannot hand or hold input either:
@@ -3794,6 +3801,8 @@ export default function App() {
                   browseUploads={browseUploads}
                   transferDirPath={agentTransferDir}
                   endSessionStatus={endSessionStatus}
+                  foregroundElevated={foregroundElevated}
+                  onRequestAdminRights={adminRightsView(adminRights, observing).canRequest ? requestAdminRights : undefined}
                   onDisconnect={handleDisconnect}
                   pinnedMonitorId={pinnedMonitorId}
                   monitorCanvas={monitorCanvas}

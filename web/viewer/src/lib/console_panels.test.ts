@@ -488,7 +488,7 @@ describe("attended-session helpers (docs/12 §9)", () => {
       expect(attendedStateHint(s)).toBeTruthy();
     }
     // exact strings so a changed hint string fails
-    expect(attendedStateHint("consented")).toBe("Consent granted — you can connect.");
+    expect(attendedStateHint("consented")).toBe("They approved — you can connect.");
     expect(attendedStateHint("declined")).toBe("The user declined the session.");
     expect(attendedStateHint("expired")).toBe("The code or session expired.");
   });
@@ -1981,5 +1981,44 @@ describe("endSessionConfirmText (menu redesign wave 9)", () => {
   it("never shows a bare id in place of a person", () => {
     expect(endSessionConfirmText("OFFICE-01", "aaaaaaaa-1111-4111-8111-111111111111")).toContain("The technician in it is disconnected");
     expect(endSessionConfirmText("OFFICE-01", "")).toContain("The technician in it is disconnected");
+  });
+});
+
+describe("support sessions (docs/80)", () => {
+  it("auto-connects only this tab's own approved session, once, and not while connecting", async () => {
+    const { shouldAutoConnect } = await import("./console_panels");
+    const base = { enabled: true, session: { id: "s1", state: "consented" as const }, createdHereId: "s1", alreadyTriedId: null, connecting: false };
+    expect(shouldAutoConnect(base)).toBe(true);
+    expect(shouldAutoConnect({ ...base, enabled: false })).toBe(false);
+    expect(shouldAutoConnect({ ...base, createdHereId: "other" })).toBe(false); // picked from the shared list
+    expect(shouldAutoConnect({ ...base, alreadyTriedId: "s1" })).toBe(false); // never twice
+    expect(shouldAutoConnect({ ...base, connecting: true })).toBe(false);
+    expect(shouldAutoConnect({ ...base, session: { id: "s1", state: "pending" } })).toBe(false);
+    expect(shouldAutoConnect({ ...base, session: { id: "s1", state: "active" } })).toBe(false); // already connected
+    expect(shouldAutoConnect({ ...base, session: null })).toBe(false);
+  });
+
+  it("starts in the last-used group while it is still offered, else the only group, else none", async () => {
+    const { defaultSupportGroup } = await import("./console_panels");
+    const groups = [{ id: "a" }, { id: "b" }];
+    expect(defaultSupportGroup(groups, "b")).toBe("b");
+    expect(defaultSupportGroup(groups, "gone")).toBe("");
+    expect(defaultSupportGroup(groups, null)).toBe("");
+    expect(defaultSupportGroup([{ id: "only" }], null)).toBe("only");
+    expect(defaultSupportGroup([{ id: "only" }], "gone")).toBe("only");
+  });
+
+  it("reads and writes the browser preferences, with defaults when storage is missing or throws", async () => {
+    const { readSupportPrefs, writeSupportPref } = await import("./console_panels");
+    const map = new Map<string, string>();
+    const storage = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+    expect(readSupportPrefs(storage)).toEqual({ autoConnect: true, lastGroup: null });
+    writeSupportPref(storage, "autoConnect", false);
+    writeSupportPref(storage, "lastGroup", "g1");
+    expect(readSupportPrefs(storage)).toEqual({ autoConnect: false, lastGroup: "g1" });
+    expect(readSupportPrefs(null)).toEqual({ autoConnect: true, lastGroup: null });
+    const throwing = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); } };
+    expect(readSupportPrefs(throwing)).toEqual({ autoConnect: true, lastGroup: null });
+    expect(() => writeSupportPref(throwing, "autoConnect", true)).not.toThrow();
   });
 });

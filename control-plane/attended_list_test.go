@@ -133,3 +133,56 @@ func TestPgAttendedListTenantScopeAndPagination(t *testing.T) {
 		}
 	}
 }
+
+// docs/80 D1: ?live=1 keeps only sessions that can still matter. The Pg SQL and the in-memory rule
+// (attendedIsLive) must agree on every case.
+func TestPgAttendedListLive(t *testing.T) {
+	pool := newTestPool(t)
+	applyMachineDeviceUniqueMigration(t, pool)
+	applyDeviceIdentityMigration(t, pool)
+	applyAttendedMigration(t, pool)
+	tid, uid := provisionUser(t, pool, "live-one", "live@example.test", "password-1234")
+	gid := seedGroup(t, pool, tid)
+	store := NewPgAttendedStore(pool)
+	ctx := context.Background()
+	mk := func(state, extra string) string {
+		sess := &AttendedSession{GroupID: gid, TechnicianID: uid}
+		if _, err := store.Create(ctx, tid, sess); err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, pool, `UPDATE attended_session SET state = $2`+extra+` WHERE id = $1`, sess.ID, state)
+		return sess.ID
+	}
+	want := map[string]bool{
+		mk("pending", ""): true,
+		mk("pending", ", expires_at = now() - interval '1 minute'"): false, // code expired
+		mk("redeemed", ""):  true,
+		mk("consented", ""): true,
+		mk("active", ""):    true,
+		mk("active", ", created_at = now() - interval '13 hours'"): false, // abandoned, older than the window
+		mk("ended", ""):    false,
+		mk("declined", ""): false,
+		mk("expired", ""):  false,
+	}
+	for _, db := range []*PgAttendedStore{store, NewPgAttendedStore(newAppRolePool(t, ctx))} {
+		rows, err := db.ListLive(ctx, tid, AllGroups(), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, r := range rows {
+			got[r.ID] = true
+			if !attendedIsLive(r, time.Now()) {
+				t.Errorf("Pg listed %s (%s) as live but attendedIsLive disagrees", r.ID, r.State)
+			}
+		}
+		for id, live := range want {
+			if got[id] != live {
+				t.Errorf("session %s: live=%v, want %v", id, got[id], live)
+			}
+		}
+		if rows, err := db.ListLive(ctx, tid, Groups(seedGroup(t, pool, tid)), 100); err != nil || len(rows) != 0 {
+			t.Fatalf("scope leak: %v %+v", err, rows)
+		}
+	}
+}

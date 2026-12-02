@@ -1818,3 +1818,33 @@ describe("docs/73 request-for-control codec (shared vectors with crates/agent-co
     ]);
   });
 });
+
+describe("ForegroundElevated (docs/80 D6)", () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+
+  it("has the agent's pinned wire shape and routes to its handler", () => {
+    expect(new TextDecoder().decode(encodeControl({ t: "ForegroundElevated", c: { elevated: true } }))).toBe(
+      '{"t":"ForegroundElevated","c":{"elevated":true}}',
+    );
+    expect(decodeControl(enc('{"t":"ForegroundElevated","c":{"elevated":false}}'))).toEqual({
+      t: "ForegroundElevated",
+      c: { elevated: false },
+    });
+    const seen: boolean[] = [];
+    const client = new ControlClient(() => {}, { onForegroundElevated: (e) => seen.push(e) });
+    client.handleMessage(encodeControl({ t: "ForegroundElevated", c: { elevated: true } }));
+    client.handleMessage(encodeControl({ t: "ForegroundElevated", c: { elevated: false } }));
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("is decoded strictly", () => {
+    for (const b of [
+      '{"t":"ForegroundElevated"}',
+      '{"t":"ForegroundElevated","c":{}}',
+      '{"t":"ForegroundElevated","c":{"elevated":"yes"}}',
+      '{"t":"ForegroundElevated","c":{"elevated":1}}',
+    ]) {
+      expect(() => decodeControl(enc(b)), b).toThrow("malformed ForegroundElevated");
+    }
+  });
+});

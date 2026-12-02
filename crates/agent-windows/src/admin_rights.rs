@@ -109,6 +109,12 @@ impl AdminRights {
         }
     }
 
+    /// Whether the guest has granted admin rights and the elevated helper is attached (input then
+    /// reaches elevated windows through it).
+    pub(crate) fn is_granted(&self) -> bool {
+        self.granted.load(Ordering::SeqCst)
+    }
+
     fn send(&self, state: AdminRightsState, reason: Option<&str>) {
         let _ = self.updates.send((state, reason.map(str::to_string)));
     }
@@ -254,6 +260,14 @@ fn launch_with_uac(retire: Arc<AtomicBool>) -> Launch {
     }
 }
 
+/// docs/80 D6: whether to tell the console the window in front is out of reach. True when the
+/// foreground process runs at a higher integrity level than this agent (UIPI drops our injected
+/// input) and admin rights are NOT granted (a granted helper injects from a high-integrity
+/// process, so nothing is blocked). An unreadable foreground reads as not elevated.
+pub(crate) fn report_elevated(fg_rid: Option<u32>, own_rid: u32, granted: bool) -> bool {
+    !granted && fg_rid.is_some_and(|fg| fg > own_rid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +387,21 @@ mod tests {
                 assert!(!publisher_check().contains('"'));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod report_elevated_tests {
+    use super::report_elevated;
+
+    #[test]
+    fn reports_only_a_higher_foreground_without_rights() {
+        assert!(report_elevated(Some(0x3000), 0x2000, false));
+        assert!(report_elevated(Some(0x4000), 0x2000, false));
+        assert!(!report_elevated(Some(0x2000), 0x2000, false));
+        assert!(!report_elevated(Some(0x1000), 0x2000, false));
+        assert!(!report_elevated(None, 0x2000, false));
+        // Granted: the elevated helper reaches the window.
+        assert!(!report_elevated(Some(0x3000), 0x2000, true));
     }
 }

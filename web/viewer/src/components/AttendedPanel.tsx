@@ -1,5 +1,5 @@
 /**
- * Attended (on-demand) support sessions — the console side of docs/12 §9.
+ * Attended (on-demand) support sessions — the console side of docs/12 §9, made simpler by docs/80.
  *
  * Start mints a one-time code + join link (`POST /attended-sessions`; the code is shown ONCE —
  * only its hash is stored). The panel then polls `GET /attended-sessions/{id}` while the user
@@ -10,8 +10,12 @@
  * (`POST …/promote`) stashes an enrollment token the guest picks up to become permanent; End
  * closes the session and reaps the ephemeral machine.
  *
+ * docs/80: the list shows only LIVE sessions (`?live=1`; "Show past sessions" loads the full history), the
+ * session this tab started connects by itself when the person approves (D2, switchable, remembered), the group
+ * defaults to the last one used (D3), and the secondary actions sit under "More options" (D4).
+ *
  * All non-render logic lives in `lib/console_panels.ts` (startAttendedFlow, connectAttendedFlow,
- * canConnectAttended, …) where it is unit-tested DOM-less.
+ * canConnectAttended, shouldAutoConnect, …) where it is unit-tested DOM-less.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -31,15 +35,18 @@ import {
   attendedTone,
   canConnectAttended,
   connectAttendedFlow,
+  defaultSupportGroup,
   pollAttendedSession,
   promoteResultMessage,
+  readSupportPrefs,
+  shouldAutoConnect,
   startAttendedFlow,
+  writeSupportPref,
 } from "../lib/console_panels";
 
 export interface AttendedPanelProps {
   api: ConsoleApi;
   onOpenInApp?: (sessionId: string) => boolean;
-  /** Hand a consent-gated connect's signaling envelope to the live-session machinery. */
   /**
    * Hand the live session to the workspace.
    *
@@ -53,10 +60,15 @@ export interface AttendedPanelProps {
   onConnect: (connected: ConnectedAttendedSession) => void;
 }
 
+function browserStorage(): Storage | null {
+  try { return window.localStorage; } catch { return null; }
+}
+
 export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProps) {
   const epoch = useRef(0);
   const revision = useRef(0);
   const [rows, setRows] = useState<AttendedSessionRecord[]>([]);
+  const [showPast, setShowPast] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [listBusy, setListBusy] = useState(false);
@@ -78,33 +90,45 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
   const [copyFeedback, setCopyFeedback] = useState<{ id: string; message: string } | null>(null);
   const copyRequest = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  const [autoConnect, setAutoConnect] = useState(() => readSupportPrefs(browserStorage()).autoConnect);
+  // The session the auto-connect already fired for (docs/80 D2: once per session).
+  const autoTriedRef = useRef<string | null>(null);
   // The id the poll loop watches; a ref so the interval closure always sees the latest.
   const watchIdRef = useRef<string | null>(null);
 
-  const loadSessions = useCallback(async (offset = 0) => {
+  const loadSessions = useCallback(async (offset = 0, past = showPast) => {
     const generation = epoch.current;
     const request = ++listRequest.current;
     setListBusy(true); setListError(null);
     try {
-      const page = await api.listAttendedSessions(offset);
-      if (epoch.current !== generation || listRequest.current !== request) return;
-      setRows(previous => offset === 0 ? page.sessions : [...previous, ...page.sessions.filter(s => !previous.some(p => p.id === s.id))]);
-      setHasMore(page.has_more); setNextOffset(offset + page.sessions.length);
+      if (past) {
+        const page = await api.listAttendedSessions(offset);
+        if (epoch.current !== generation || listRequest.current !== request) return;
+        setRows(previous => offset === 0 ? page.sessions : [...previous, ...page.sessions.filter(s => !previous.some(p => p.id === s.id))]);
+        setHasMore(page.has_more); setNextOffset(offset + page.sessions.length);
+      } else {
+        const live = await api.listLiveAttendedSessions();
+        if (epoch.current !== generation || listRequest.current !== request) return;
+        setRows(live); setHasMore(false); setNextOffset(live.length);
+      }
     } catch {
       if (epoch.current === generation && listRequest.current === request) setListError("Could not load support sessions. Try Refresh.");
     } finally {
       if (epoch.current === generation && listRequest.current === request) setListBusy(false);
     }
-  }, [api]);
+  }, [api, showPast]);
 
   useEffect(() => {
     epoch.current++; revision.current++;
     copyRequest.current++; setCopyFeedback(null);
-    setReason(""); setCreated(null); setSession(null); watchIdRef.current = null;
+    setReason(""); setCreated(null); setSession(null); watchIdRef.current = null; autoTriedRef.current = null;
     setRows([]); setHasMore(false); setBusy(false); setConnecting(false); setPromoted(false); setError(null);
-    void loadSessions();
+    setShowPast(false);
+    void loadSessions(0, false);
     return () => { epoch.current++; revision.current++; copyRequest.current++; watchIdRef.current = null; };
-  }, [api, loadSessions]);
+    // loadSessions changes with showPast; an account/api change is what resets the panel.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
 
   useEffect(() => {
     let active = true;
@@ -115,8 +139,8 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
     void api.listMachineGroups().then((items) => {
       if (!active) return;
       setGroups(items);
-      // A sole group needs no configuration. Never invent a group ID for a real tenant.
-      setGroupId(items.length === 1 ? items[0].id : "");
+      // docs/80 D3: the last group used in this browser, else the sole group. Never an invented ID.
+      setGroupId(defaultSupportGroup(items, readSupportPrefs(browserStorage()).lastGroup));
     }, () => {
       if (active) setGroupError("Could not load machine groups. Reopen this panel to try again.");
     }).finally(() => {
@@ -138,9 +162,11 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
       setError(outcome.message);
       return;
     }
+    writeSupportPref(browserStorage(), "lastGroup", groupId);
     setCreated(outcome.created);
     setSession(outcome.created.session);
     watchIdRef.current = outcome.created.session.id;
+    setReason("");
     void loadSessions();
   }, [api, groupId, reason, loadSessions]);
 
@@ -184,12 +210,25 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
     if (epoch.current !== generation) return;
     setConnecting(false);
     if (!outcome.ok) {
-      setError(outcome.awaitingConsent ? "The user has not consented yet." : outcome.message);
+      setError(outcome.awaitingConsent ? "They have not approved yet." : outcome.message);
       return;
     }
     setSession(outcome.connected.session);
     onConnect(outcome.connected);
   }, [api, session, onConnect, onOpenInApp]);
+
+  // docs/80 D2: connect by itself when the person approves this tab's own new session.
+  useEffect(() => {
+    if (!shouldAutoConnect({
+      enabled: autoConnect,
+      session,
+      createdHereId: created?.session.id ?? null,
+      alreadyTriedId: autoTriedRef.current,
+      connecting: connecting || busy,
+    })) return;
+    autoTriedRef.current = session!.id;
+    void handleConnect();
+  }, [autoConnect, session, created, connecting, busy, handleConnect]);
 
   const handlePromote = useCallback(async () => {
     if (!session) return;
@@ -215,13 +254,13 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
       const ended = await api.endAttendedSession(session.id);
       if (epoch.current !== generation) return;
       setSession(ended);
-      setRows(previous => previous.map(row => row.id === ended.id ? ended : row));
+      setRows(previous => showPast ? previous.map(row => row.id === ended.id ? ended : row) : previous.filter(row => row.id !== ended.id));
     } catch (e) {
       if (epoch.current === generation) setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (epoch.current === generation) setBusy(false);
     }
-  }, [api, session]);
+  }, [api, session, showPast]);
 
   async function copyInvitation(value: string, label: string) {
     if (!session) return;
@@ -236,8 +275,20 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
     }
   }
 
+  function toggleAutoConnect(on: boolean) {
+    setAutoConnect(on);
+    writeSupportPref(browserStorage(), "autoConnect", on);
+  }
+
+  function togglePast() {
+    const past = !showPast;
+    setShowPast(past);
+    void loadSessions(0, past);
+  }
+
   const state = session?.state;
   const invitation = created?.session.id === session?.id ? created : null;
+  const awaitingAutoConnect = autoConnect && !!invitation && !!state && !attendedPollDone(state) && state !== "active";
   function selectSession(row: AttendedSessionRecord) {
     copyRequest.current++; setCopyFeedback(null);
     revision.current++;
@@ -248,7 +299,7 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
   return (
     <div className="panel panel--attended">
       <div className="panel__toolbar">
-        <span className="panel__toolbar-title">Support session</span>
+        <span className="panel__toolbar-title">Support</span>
         {error && (
           <span className="panel__toolbar-error" role="alert" data-testid="attended-error">
             {error}
@@ -258,28 +309,28 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
 
       <div className="panel__form">
         <label className="panel__toolbar-field">
-          Machine group
-          <select
-            data-testid="attended-group"
-            value={groupId}
-            onChange={(e) => setGroupId(e.target.value)}
-            disabled={loadingGroups || busy || groups.length === 0}
-          >
-            <option value="" disabled>
-              {loadingGroups ? "Loading groups…" : groups.length ? "Select a group…" : "No groups available"}
-            </option>
-            {groupPickerOptions.map((group) => <option key={group.id} value={group.id}>{group.label}</option>)}
-          </select>
-        </label>
-        <label className="panel__toolbar-field">
-          Reason (shown to the user)
+          What do they need help with? (optional, shown to them)
           <input
             data-testid="attended-reason"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="e.g. printer support"
+            placeholder="e.g. printer setup"
           />
         </label>
+        {groups.length > 1 && (
+          <label className="panel__toolbar-field">
+            Machine group
+            <select
+              data-testid="attended-group"
+              value={groupId}
+              onChange={(e) => setGroupId(e.target.value)}
+              disabled={loadingGroups || busy}
+            >
+              <option value="" disabled>Select a group…</option>
+              {groupPickerOptions.map((group) => <option key={group.id} value={group.id}>{group.label}</option>)}
+            </select>
+          </label>
+        )}
         <button
           className="panel__action"
           data-testid="attended-start"
@@ -288,34 +339,27 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
         >
           {busy && !created ? "Starting…" : "Start support session"}
         </button>
+        <label className="panel__toolbar-field panel__toolbar-field--inline">
+          <input
+            type="checkbox"
+            data-testid="attended-autoconnect"
+            checked={autoConnect}
+            onChange={(e) => toggleAutoConnect(e.target.checked)}
+          />
+          Connect automatically when they join
+        </label>
       </div>
+      {loadingGroups && <p role="status">Loading groups…</p>}
       {groupError && <p role="alert">{groupError}</p>}
       {!loadingGroups && !groupError && groups.length === 0 && (
         <p>Create a machine group under Machine groups, or ask your administrator for access to one.</p>
       )}
 
-      <section aria-label="Shared support sessions" className="panel__detail">
-        <h3>Support sessions</h3>
-        <p>Sessions shared with your account and authorized colleagues. Select one to view its status and controls.</p>
-        <button className="panel__action" onClick={() => void loadSessions()} disabled={listBusy}>Refresh</button>
-        {listError && <p role="alert">{listError}</p>}
-        {!listBusy && !listError && rows.length === 0 && <p>No support sessions found.</p>}
-        <ul>{rows.map(row => <li key={row.id}>
-          <button className="panel__action" aria-pressed={session?.id === row.id}
-            disabled={busy || connecting} onClick={() => selectSession(row)}>
-            {row.reason || "Support session"} — {pathLabelFor(groupPathMap, row.group_id)} — {row.state} — {new Date(row.created_at).toLocaleString()}
-          </button>
-        </li>)}</ul>
-        {listBusy && <p role="status">Loading sessions…</p>}
-        {hasMore && <button className="panel__action" disabled={listBusy} onClick={() => void loadSessions(nextOffset)}>Load more</button>}
-      </section>
-
       {session && (
-        <div className="panel__detail">
+        <div className="panel__detail" data-testid="attended-detail">
+          <h3>{session.reason || "Support session"}{groups.length > 1 && <> · {pathLabelFor(groupPathMap, session.group_id)}</>}</h3>
           {invitation && <>
-          <p>
-            Share this code or join link with the person you are helping. Keep this page open; the invitation cannot be retrieved after you leave.
-          </p>
+          <p>Send them this link (or read them the code). Keep this page open until they join.</p>
           {/* data-code carries the RAW code for the e2e harness; the text shows the grouped form. */}
           <p
             className="panel__mono panel__code"
@@ -325,20 +369,17 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
             {invitation.code}
           </p>
           <p>
-            Join link:{" "}
             <a data-testid="attended-join-url" href={invitation.join_url}>
               {invitation.join_url}
             </a>
           </p>
           <div className="panel__actions-row">
-            <button type="button" className="panel__action" data-testid="attended-copy-code" onClick={() => void copyInvitation(invitation.code, "Code")}>Copy code</button>
             <button type="button" className="panel__action" data-testid="attended-copy-link" onClick={() => void copyInvitation(new URL(invitation.join_url, window.location.href).href, "Link")}>Copy link</button>
+            <button type="button" className="panel__action" data-testid="attended-copy-code" onClick={() => void copyInvitation(invitation.code, "Code")}>Copy code</button>
             <span role="status">{copyFeedback?.id === session.id ? copyFeedback.message : ""}</span>
           </div>
           </>}
-          <p>Invitation expires: <time dateTime={session.expires_at}>{new Date(session.expires_at).toLocaleString()}</time></p>
-          {!invitation && session.state === "pending" && <p>The invitation code was shown only when this session was created. If it was lost, end this invitation and start a new support session.</p>}
-          <p>Saved status does not confirm the guest is online. If the guest connection has ended, start a new support session with the guest.</p>
+          {!invitation && session.state === "pending" && <p>The code is shown only to whoever started the session. If it was lost, end this one and start a new session.</p>}
           <p>
             <span
               className="panel__badge"
@@ -347,8 +388,12 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
             >
               {session.state}
             </span>{" "}
-            <span data-testid="attended-hint">{attendedStateHint(session.state)}</span>
-            {session.consent_user && <> Consented by: {session.consent_user}.</>}
+            <span data-testid="attended-hint">
+              {connecting ? "Connecting…" : awaitingAutoConnect && state !== "consented"
+                ? `${attendedStateHint(session.state)} You will be connected as soon as they approve.`
+                : attendedStateHint(session.state)}
+            </span>
+            {session.consent_user && <> Approved by: {session.consent_user}.</>}
           </p>
           <div className="panel__actions-row">
             <button
@@ -360,14 +405,6 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
               {connecting ? "Connecting…" : "Connect"}
             </button>
             <button
-              className="panel__action"
-              data-testid="attended-promote"
-              onClick={() => void handlePromote()}
-              disabled={!state || !canConnectAttended(state) || busy || connecting || promoted}
-            >
-              {promoted ? "Installation requested…" : "Enable unattended access"}
-            </button>
-            <button
               className="panel__action panel__action--danger"
               data-testid="attended-end"
               onClick={() => void handleEnd()}
@@ -376,35 +413,69 @@ export function AttendedPanel({ api, onConnect, onOpenInApp }: AttendedPanelProp
               End
             </button>
           </div>
-          {(() => {
-            const msg = promoteResultMessage(promoted, session.promote_result);
-            if (msg.pending) {
-              return (
-                <p className="panel__hint" data-testid="attended-promote-pending">
-                  Waiting for guest to approve the Windows administrator prompt…
-                </p>
-              );
-            }
-            if (msg.text) {
-              return (
-                <p
-                  className="panel__hint"
-                  data-testid="attended-promote-result"
-                  data-success={String(session.promote_result?.success ?? false)}
-                >
-                  {msg.text}
-                </p>
-              );
-            }
-            return null;
-          })()}
-          <p className="panel__hint">
-            When unattended access is enabled, the guest must approve a Windows administrator
-            prompt. A compatible Support client (attend CLI) triggers this automatically.
-          </p>
-          <ManagedInstallDownload api={api} groupId={session.group_id} />
+          <details className="panel__more" data-testid="attended-more">
+            <summary>More options</summary>
+            <div className="panel__actions-row">
+              <button
+                className="panel__action"
+                data-testid="attended-promote"
+                onClick={() => void handlePromote()}
+                disabled={!state || !canConnectAttended(state) || busy || connecting || promoted}
+              >
+                {promoted ? "Installation requested…" : "Enable unattended access"}
+              </button>
+            </div>
+            {(() => {
+              const msg = promoteResultMessage(promoted, session.promote_result);
+              if (msg.pending) {
+                return (
+                  <p className="panel__hint" data-testid="attended-promote-pending">
+                    Waiting for them to approve the Windows administrator prompt…
+                  </p>
+                );
+              }
+              if (msg.text) {
+                return (
+                  <p
+                    className="panel__hint"
+                    data-testid="attended-promote-result"
+                    data-success={String(session.promote_result?.success ?? false)}
+                  >
+                    {msg.text}
+                  </p>
+                );
+              }
+              return null;
+            })()}
+            <p className="panel__hint">
+              Unattended access installs DeskRally on their PC so you can connect later without them; they approve
+              a Windows administrator prompt.
+            </p>
+            <p>Invitation expires: <time dateTime={session.expires_at}>{new Date(session.expires_at).toLocaleString()}</time></p>
+            <ManagedInstallDownload api={api} groupId={session.group_id} />
+          </details>
         </div>
       )}
+
+      <section aria-label="Shared support sessions" className="panel__detail">
+        <h3>{showPast ? "All support sessions" : "In progress"}</h3>
+        <div className="panel__actions-row">
+          <button className="panel__action" onClick={() => void loadSessions(0)} disabled={listBusy}>Refresh</button>
+          <button className="panel__action" data-testid="attended-toggle-past" onClick={togglePast} disabled={listBusy}>
+            {showPast ? "Show only in progress" : "Show past sessions"}
+          </button>
+        </div>
+        {listError && <p role="alert">{listError}</p>}
+        {!listBusy && !listError && rows.length === 0 && <p>{showPast ? "No support sessions found." : "No support sessions in progress."}</p>}
+        <ul>{rows.map(row => <li key={row.id}>
+          <button className="panel__action" aria-pressed={session?.id === row.id}
+            disabled={busy || connecting} onClick={() => selectSession(row)}>
+            {row.reason || "Support session"}{groups.length > 1 && <> — {pathLabelFor(groupPathMap, row.group_id)}</>} — {row.state} — {new Date(row.created_at).toLocaleString()}
+          </button>
+        </li>)}</ul>
+        {listBusy && <p role="status">Loading sessions…</p>}
+        {hasMore && <button className="panel__action" disabled={listBusy} onClick={() => void loadSessions(nextOffset)}>Load more</button>}
+      </section>
     </div>
   );
 }

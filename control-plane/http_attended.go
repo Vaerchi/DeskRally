@@ -943,6 +943,20 @@ func (s *Server) handleListAttended(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, _ := p.Grant.ScopeFor(CapViewSessions)
+	// docs/80 D1: ?live=1 lists only the sessions that can still matter (no pagination: they are few).
+	if live := r.URL.Query()["live"]; len(live) > 0 {
+		if len(live) != 1 || live[0] != "1" {
+			writeError(w, http.StatusBadRequest, "invalid live filter")
+			return
+		}
+		rows, err := s.Attended.ListLive(r.Context(), p.TenantID, scope, 100)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not list attended sessions")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": rows, "has_more": false})
+		return
+	}
 	limit, offset := 50, 0
 	for _, param := range []struct {
 		name     string

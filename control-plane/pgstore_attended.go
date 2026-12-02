@@ -411,6 +411,38 @@ func (s *PgAttendedStore) ByToken(ctx context.Context, attendToken string) (*Att
 	return a, nil
 }
 
+// ListLive implements AttendedStore (docs/80 D1; the same rule as attendedIsLive).
+func (s *PgAttendedStore) ListLive(ctx context.Context, tenantID string, scope GroupScope, limit int) ([]AttendedSession, error) {
+	out := make([]AttendedSession, 0)
+	groups := scope.CoveredIDs()
+	if groups == nil {
+		groups = []string{}
+	}
+	err := withTenant(ctx, s.Pool, tenantID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+attendedColumns+` FROM attended_session
+   WHERE tenant_id = $1 AND ($2::boolean OR group_id = ANY($3::uuid[]))
+     AND created_at > now() - make_interval(secs => $5)
+     AND ((state = 'pending' AND expires_at > now()) OR state IN ('redeemed', 'consented', 'active'))
+   ORDER BY created_at DESC, id DESC LIMIT $4`, tenantID, scope.All, groups, limit, AttendedLiveWindow.Seconds())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			row, err := scanAttended(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, *row)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // List filters before LIMIT so inaccessible rows neither leak nor hide permitted sessions.
 func (s *PgAttendedStore) List(ctx context.Context, tenantID string, scope GroupScope, limit, offset int) ([]AttendedSession, error) {
 	out := make([]AttendedSession, 0)

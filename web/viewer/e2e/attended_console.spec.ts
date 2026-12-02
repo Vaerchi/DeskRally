@@ -217,14 +217,10 @@ test("console UI: start attended → code shown → Connect gated on consent →
   expect(await waitFor(async () => guestLog.includes("SESSION INDICATOR"), 20_000),
     "guest should consent and start its session").toBe(true);
 
-  // 4. The panel's consent watch flips the state badge and enables Connect — no manual refresh.
-  await expect(page.getByTestId("attended-state")).toHaveText(/consented|active/, {
-    timeout: 15_000,
-  });
-  await expect(connectBtn).toBeEnabled();
-
-  // 5. One click connects: the consent-gated ticket drives the standard WebRTC path.
-  await connectBtn.click();
+  // 4-5. docs/80 D2: the panel's consent watch sees the approval and, because this tab started the session and
+  // "Connect automatically when they join" is on by default, CONNECTS BY ITSELF - no click, no manual refresh.
+  // The consent-gated ticket drives the standard WebRTC path.
+  await expect(page.getByTestId("attended-autoconnect")).toBeChecked();
   await page.waitForFunction(
     () => (window as unknown as { __rmt?: { state: string } }).__rmt?.state === "connected",
     undefined,
@@ -342,9 +338,12 @@ test("console UI: Promote button sends the promote request and the guest agent d
     // exactly one group exists; when a prior test run left a group in the shared CP instance the
     // panel may have two groups and keeps groupId="" — the select gives us a stable way to pick
     // one regardless of how many groups are present, without relying on the auto-select heuristic.
+    // docs/80 D3: the picker is shown only when there is more than one group (one group is preselected).
+    await expect(page.getByTestId("attended-start").or(page.getByTestId("attended-group")).first()).toBeVisible({ timeout: 15_000 });
     const groupSelect = page.getByTestId("attended-group");
-    await expect(groupSelect).toBeEnabled({ timeout: 15_000 });
-    await groupSelect.selectOption({ index: 1 });
+    if (await groupSelect.count()) await groupSelect.selectOption({ index: 1 });
+    // This test is about promotion, not connecting: keep the panel on screen (docs/80 D2 would auto-connect).
+    await page.getByTestId("attended-autoconnect").uncheck();
     await page.getByTestId("attended-reason").fill("Promote test — attended-to-unattended conversion");
     await page.getByTestId("attended-start").click();
 
@@ -387,6 +386,8 @@ test("console UI: Promote button sends the promote request and the guest agent d
     await expect(page.getByTestId("attended-state")).toHaveText(/consented|active/, {
       timeout: 15_000,
     });
+    // docs/80 D4: unattended access lives under "More options".
+    await page.getByTestId("attended-more").locator("summary").click();
     const promoteBtn = page.getByTestId("attended-promote");
     await expect(promoteBtn).toBeEnabled({ timeout: 5_000 });
     await expect(promoteBtn).toHaveText("Enable unattended access");

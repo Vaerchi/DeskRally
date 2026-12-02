@@ -471,6 +471,8 @@ export type ControlMessage =
   // docs/53, agent → controller: whether this attended session can ask the guest for admin rights,
   // sent once at session start. An agent that never sends it cannot; the viewer offers no button.
   | { t: "AdminRightsAvailable"; c: { available: boolean; reason: string | null } }
+  /** docs/80 D6: the window in front runs at a higher integrity than the agent, so input cannot reach it. */
+  | { t: "ForegroundElevated"; c: { elevated: boolean } }
   // docs/53, controller → agent: ask the guest for admin rights (a controlling technician only).
   | { t: "RequestAdminRights" }
   | { t: "SetKeepAwake" | "KeepAwakeState"; c: { on: boolean } }
@@ -862,6 +864,9 @@ export function encodeControl(msg: ControlMessage): Uint8Array {
       break;
     case "AdminRightsAvailable":
       obj = { t: msg.t, c: { available: msg.c.available, reason: msg.c.reason } };
+      break;
+    case "ForegroundElevated":
+      obj = { t: msg.t, c: { elevated: msg.c.elevated } };
       break;
     case "SetKeepAwake":
     case "KeepAwakeState":
@@ -1456,6 +1461,11 @@ export function decodeControl(bytes: Uint8Array): ControlMessage {
       if (c.reason != null && typeof c.reason !== "string") throw new Error("malformed AdminRightsAvailable");
       return { t: "AdminRightsAvailable", c: { available: c.available, reason: (c.reason as string | null | undefined) ?? null } };
     }
+    case "ForegroundElevated": {
+      const c = obj.c as { elevated?: unknown } | undefined;
+      if (!c || typeof c.elevated !== "boolean") throw new Error("malformed ForegroundElevated");
+      return { t: "ForegroundElevated", c: { elevated: c.elevated } };
+    }
     case "SetKeepAwake":
     case "KeepAwakeState": {
       const c = obj.c as { on?: unknown } | undefined;
@@ -1897,6 +1907,8 @@ export class ControlClient {
   private readonly onTransferDir?: (path: string) => void;
   /** docs/53: the agent says whether this session can ask the guest for admin rights. */
   private readonly onAdminRightsAvailable?: (available: boolean, reason: string | null) => void;
+  /** docs/80 D6: whether the foreground window is elevated relative to the agent (attended hosts only). */
+  private readonly onForegroundElevated?: (elevated: boolean) => void;
   /** docs/53: where an admin-rights request stands. */
   private readonly onKeepAwakeState?: (on: boolean) => void;
   private readonly onAdminRightsResult?: (state: AdminRightsState, reason: string | null) => void;
@@ -1981,6 +1993,7 @@ export class ControlClient {
       onSessionLeaseRequired?: (renewWithinMs: number) => void;
       onTransferDir?: (path: string) => void;
       onAdminRightsAvailable?: (available: boolean, reason: string | null) => void;
+      onForegroundElevated?: (elevated: boolean) => void;
       onKeepAwakeState?: (on: boolean) => void;
       onAdminRightsResult?: (state: AdminRightsState, reason: string | null) => void;
       onInputHandoffAvailable?: (available: boolean) => void;
@@ -2023,6 +2036,7 @@ export class ControlClient {
     this.onSessionLimitWarning = handlers.onSessionLimitWarning;
     this.onTransferDir = handlers.onTransferDir;
     this.onAdminRightsAvailable = handlers.onAdminRightsAvailable;
+    this.onForegroundElevated = handlers.onForegroundElevated;
     this.onKeepAwakeState = handlers.onKeepAwakeState;
     this.onAdminRightsResult = handlers.onAdminRightsResult;
     this.onInputHandoffAvailable = handlers.onInputHandoffAvailable;
@@ -2439,6 +2453,9 @@ export class ControlClient {
         break;
       case "AdminRightsAvailable":
         this.onAdminRightsAvailable?.(msg.c.available, msg.c.reason);
+        break;
+      case "ForegroundElevated":
+        this.onForegroundElevated?.(msg.c.elevated);
         break;
       case "KeepAwakeState":
         this.onKeepAwakeState?.(msg.c.on);

@@ -87,6 +87,8 @@ export function JoinPage({ code: rawCode, origin, productName, defaultOrigin, do
   const [enteredCode, setEnteredCode] = useState(() => validatedAttendCode(rawCode));
   const [codeError, setCodeError] = useState("");
   const [code, setCode] = useState(() => validatedAttendCode(rawCode));
+  // docs/80 D5: a code that arrived in the link needs no typing - step 1 collapses to one line with Change.
+  const [editingCode, setEditingCode] = useState(() => !validatedAttendCode(rawCode));
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [codeCopyState, setCodeCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [bundleState, setBundleState] = useState<"idle" | "downloading" | "failed" | "unavailable">("idle");
@@ -197,11 +199,17 @@ export function JoinPage({ code: rawCode, origin, productName, defaultOrigin, do
     >
         {/* ---- Step 1: the code. Continue checks only its SHAPE and moves the guest on: it never asks the
             server whether the code is live (that would be a code-validity oracle). ---- */}
-        <section className="join__step" aria-labelledby="join-step1" data-testid="join-step-code">
+        <section className={`join__step${!editingCode && code ? " join__step--done" : ""}`} aria-labelledby="join-step1" data-testid="join-step-code">
           <h2 id="join-step1" className="join__stephead">
-            <span className="join__stepnum">1</span> Enter your session code
+            <span className="join__stepnum">1</span> {!editingCode && code ? "Your session code" : "Enter your session code"}
           </h2>
-          <form className="join__session-form" onSubmit={(event) => {
+          {!editingCode && code ? (
+            <p className="join__code-line" data-testid="join-code-summary">
+              <span className="join__mono">{groupAttendCode(code)}</span>{" "}
+              <button className="join__linkbutton" type="button" data-testid="join-change-code"
+                onClick={() => setEditingCode(true)}>Change</button>
+            </p>
+          ) : <form className="join__session-form" onSubmit={(event) => {
             event.preventDefault();
             const validated = validatedAttendCode(enteredCode.trim().replace(/[- ]/g, ""));
             if (!validated) {
@@ -223,7 +231,7 @@ export function JoinPage({ code: rawCode, origin, productName, defaultOrigin, do
               <button className="join__action" type="submit" data-testid="join-continue">Continue</button>
             </div>
             {codeError && <p id="support-code-error" role="alert">{codeError}</p>}
-          </form>
+          </form>}
           {!code && <p data-testid="join-no-code">Ask your technician for a session code or support link.</p>}
         </section>
 

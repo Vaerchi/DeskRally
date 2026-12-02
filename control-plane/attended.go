@@ -141,6 +141,9 @@ type AttendedRedeem struct {
 type AttendedStore interface {
 	// List applies tenant and capability scope before pagination.
 	List(ctx context.Context, tenantID string, scope GroupScope, limit, offset int) ([]AttendedSession, error)
+	// ListLive is List restricted to sessions that can still matter (docs/80 D1): pending with an unexpired
+	// code, or redeemed/consented/active - all created within AttendedLiveWindow. Newest first, at most limit.
+	ListLive(ctx context.Context, tenantID string, scope GroupScope, limit int) ([]AttendedSession, error)
 
 	// Create mints a pending session and its attend code, returning the PLAINTEXT code once. s is
 	// populated with the store-assigned ID/State/CreatedAt/ExpiresAt.
@@ -589,6 +592,41 @@ func (s *InMemoryAttendedStore) ByToken(_ context.Context, attendToken string) (
 		}
 	}
 	return nil, ErrAttendedInvalid
+}
+
+// AttendedLiveWindow bounds a "live" support session (docs/80 D1): the agent's own maximum session length.
+// An attended row is only ended by an explicit End, so an abandoned one would otherwise look live forever.
+const AttendedLiveWindow = 12 * time.Hour
+
+// attendedIsLive is docs/80 D1's rule, shared by the in-memory store and the Pg store's SQL (kept equal by
+// TestAttendedListLive).
+func attendedIsLive(row AttendedSession, now time.Time) bool {
+	if !row.CreatedAt.After(now.Add(-AttendedLiveWindow)) {
+		return false
+	}
+	switch row.State {
+	case AttendedPending:
+		return now.Before(row.ExpiresAt)
+	case AttendedRedeemed, AttendedConsented, AttendedActive:
+		return true
+	}
+	return false
+}
+
+// ListLive implements AttendedStore.
+func (s *InMemoryAttendedStore) ListLive(ctx context.Context, tenantID string, scope GroupScope, limit int) ([]AttendedSession, error) {
+	all, err := s.List(ctx, tenantID, scope, 1<<30, 0)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	out := make([]AttendedSession, 0)
+	for _, row := range all {
+		if attendedIsLive(row, now) && len(out) < limit {
+			out = append(out, row)
+		}
+	}
+	return out, nil
 }
 
 func (s *InMemoryAttendedStore) List(_ context.Context, tenantID string, scope GroupScope, limit, offset int) ([]AttendedSession, error) {

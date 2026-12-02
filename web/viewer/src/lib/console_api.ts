@@ -1834,6 +1834,8 @@ export interface ConsoleApi {
   revokeEnrollmentToken(id: string): Promise<void>;
   /** Mint an attended session + one-time code for `groupId` (docs/12). Code is returned ONCE. */
   listAttendedSessions(offset?: number): Promise<{ sessions: AttendedSessionRecord[]; has_more: boolean }>;
+  /** docs/80 D1: only the support sessions that can still matter (unexpired invitations, joined, connected). */
+  listLiveAttendedSessions(): Promise<AttendedSessionRecord[]>;
   createAttendedSession(groupId: string, reason?: string): Promise<CreatedAttendedSession>;
   /** Poll one attended session's state (the panel's consent watch). */
   getAttendedSession(id: string): Promise<AttendedSessionRecord>;
@@ -3275,6 +3277,15 @@ export class ConsoleApiClient implements ConsoleApi {
       throw new ConsoleApiError(200, "could not list attended sessions: malformed response", "server");
     }
     return { sessions, has_more: more };
+  }
+
+  async listLiveAttendedSessions(): Promise<AttendedSessionRecord[]> {
+    const body = await this.request(`/attended-sessions?live=1`, "list attended sessions", { method: "GET" });
+    const sessions = this.pluck<AttendedSessionRecord[]>(body, "sessions", "list attended sessions");
+    if (!Array.isArray(sessions)) {
+      throw new ConsoleApiError(200, "could not list attended sessions: malformed response", "server");
+    }
+    return sessions;
   }
 
   async getAttendedSession(id: string): Promise<AttendedSessionRecord> {

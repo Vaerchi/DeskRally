@@ -925,6 +925,14 @@ pub enum ControlMessage {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// agent → controller (docs/80 D6): whether the window in front runs at a higher integrity level
+    /// than the injecting agent, so UIPI silently drops the technician's clicks and keys into it.
+    /// Sent only by attended hosts, on change (nothing is sent until it first becomes true), and
+    /// informational: the viewer explains it and offers "Request admin rights".
+    ForegroundElevated {
+        /// True while the foreground window is elevated relative to the agent.
+        elevated: bool,
+    },
     /// controller → agent (docs/53): ask the guest for admin rights. A controlling technician in an
     /// attended session only; refused from observers and on unattended hosts.
     RequestAdminRights,
@@ -1474,6 +1482,7 @@ pub fn observer_rule(msg: &ControlMessage) -> ObserverRule {
         | ControlMessage::SessionLimitWarning { .. }
         | ControlMessage::TransferDir { .. }
         | ControlMessage::AdminRightsAvailable { .. }
+        | ControlMessage::ForegroundElevated { .. }
         | ControlMessage::AdminRightsResult { .. }
         | ControlMessage::SyncLockKeys { .. }
         | ControlMessage::SetKeepAwake { .. }

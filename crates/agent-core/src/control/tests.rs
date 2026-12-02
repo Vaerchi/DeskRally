@@ -64,6 +64,7 @@ fn observer_rule_refuses_agent_to_controller_messages() {
         ControlMessage::ViewOnlyApplied { enabled: true },
         ControlMessage::SessionEndedByGuest,
         ControlMessage::SessionLimitWarning { remaining_secs: 600 },
+        ControlMessage::ForegroundElevated { elevated: true },
     ];
     for msg in messages {
         assert!(matches!(observer_rule(&msg), ObserverRule::Refuse), "{msg:?}");
@@ -1307,6 +1308,8 @@ fn admin_rights_messages_have_pinned_shapes() {
         ControlMessage::AdminRightsResult { state: AdminRightsState::Granted, reason: None },
         r#"{"t":"AdminRightsResult","c":{"state":"granted","reason":null}}"#,
     );
+    round_trip(ControlMessage::ForegroundElevated { elevated: true }, r#"{"t":"ForegroundElevated","c":{"elevated":true}}"#);
+    round_trip(ControlMessage::ForegroundElevated { elevated: false }, r#"{"t":"ForegroundElevated","c":{"elevated":false}}"#);
     // An older or terser sender may omit the reason.
     assert_eq!(
         decode(br#"{"t":"AdminRightsResult","c":{"state":"declined"}}"#).unwrap(),

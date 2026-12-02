@@ -7,7 +7,9 @@ test.beforeEach(async ({ page }) => {
 
 test("one group starts without copying IDs, and connection still waits for guest consent", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/e2e/support_flow.html");
-  await expect(page.getByTestId("attended-group")).toHaveValue("test-group");
+  // docs/80 D3: with one group there is nothing to choose, so no picker; the request below proves the group used.
+  await expect(page.getByTestId("attended-start")).toBeEnabled();
+  await expect(page.getByTestId("attended-group")).toHaveCount(0);
   await page.getByRole("button", { name: "Start support session" }).click();
   expect(await page.evaluate(() => (window as any).supportRequests)).toEqual(["test-group"]);
   await expect(page.getByTestId("attended-join-url")).toHaveAttribute("href", "/join#0123456789ABC");
@@ -37,7 +39,8 @@ test("guest steps follow the native code-before-consent sequence", async ({ page
   await page.goto("http://127.0.0.1:5173/e2e/support_flow.html?mode=join");
   const headings = await page.locator(".join__stephead").allTextContents();
   expect(headings).toEqual([
-    "1 Enter your session code", "2 Get the DeskRally support client", "3 Approve screen sharing",
+    // docs/80 D5: the code came in the link, so step 1 is a one-line summary with Change.
+    "1 Your session code", "2 Get the DeskRally support client", "3 Approve screen sharing",
   ]);
   await expect(page.getByTestId("join-code")).toHaveText("0123-4567-89AB-C");
   await expect(page.getByTestId("join-download-link")).toHaveAttribute("href", "/download/DeskRallySupport.exe");

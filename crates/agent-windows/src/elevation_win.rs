@@ -133,7 +133,39 @@ pub(crate) fn integrity_rid() -> io::Result<u32> {
         let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
         let sid = label.Label.Sid;
         let count = *GetSidSubAuthorityCount(sid) as u32;
+        // 1.3.48 review SEC-001: never index sub-authority -1 (an integrity label always has one; fail, don't wrap).
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "integrity label has no sub-authority"));
+        }
         Ok(*GetSidSubAuthority(sid, count - 1))
+    }
+}
+
+/// The mandatory integrity RID of the process that owns the foreground window (docs/80 D6), or
+/// `None` when there is no foreground window or any step fails (a protected or system process we
+/// may not open reads as `None`; this is advisory, so it fails quiet).
+pub(crate) fn foreground_integrity_rid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries; every handle opened here is owned by an `Owned` and closed on drop.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return None;
+        }
+        let process = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        let token = process_token(process.0).ok()?;
+        let buf = token_info(token.0, TokenIntegrityLevel).ok()?;
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid) as u32;
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, count - 1))
     }
 }
 
@@ -688,6 +720,15 @@ pub(crate) fn tick_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/80 D6: the foreground query never panics; with a foreground window it reads a known
+    /// integrity level (a headless runner has none, which is `None`).
+    #[test]
+    fn foreground_integrity_rid_is_none_or_a_known_level() {
+        if let Some(rid) = foreground_integrity_rid() {
+            assert!((0x1000..=0x5000).contains(&rid), "rid {rid:#x}");
+        }
+    }
     use windows::Win32::Security::{
         RevertToSelf, SecurityIdentification, SecurityImpersonation, TokenImpersonationLevel,
         SECURITY_IMPERSONATION_LEVEL,

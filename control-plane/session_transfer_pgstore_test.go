@@ -342,8 +342,12 @@ func TestPgTransferLockOrderUnderLoad(t *testing.T) {
 	// production admission-lock wait (3 s, fail-closed) also expires on a merely SLOW box, which made this
 	// test fail ~1% of runs with 55P03 on the build box (12-01: 158/160 before and 108/110 after the end_reason
 	// change) without any inversion. Give the waits room here so only a real ordering fault fails it.
-	defer func(prev time.Duration) { sessionStartLockWait = prev }(sessionStartLockWait)
-	sessionStartLockWait = 60 * time.Second
+	// Every bounded wait these transactions can hit: the admission lock, and the audit-chain and group-tree waits,
+	// whose set_config('lock_timeout') also governs any lock the same transaction waits on afterwards (12-01: with
+	// only the admission wait raised, an offer still failed 1/60 at 'lock wait bound reached').
+	defer func(a, b, c time.Duration) { sessionStartLockWait, mgmtAuditLockWait, groupTreeLockWait = a, b, c }(
+		sessionStartLockWait, mgmtAuditLockWait, groupTreeLockWait)
+	sessionStartLockWait, mgmtAuditLockWait, groupTreeLockWait = 60*time.Second, 60*time.Second, 60*time.Second
 	h := newPgTransferHarness(t)
 	const rounds = 8
 	var bad sync.Map

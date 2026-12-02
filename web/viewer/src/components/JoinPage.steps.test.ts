@@ -16,15 +16,26 @@ const headings = (html: string) => [...html.matchAll(/<h2[^>]*join__stephead[^>]
 
 describe("steps run: code, client, approval", () => {
   it("lists the three steps in order", () => {
-    expect(headings(render({ download }))).toEqual([
+    expect(headings(render({ download, code: undefined }))).toEqual([
       "1 Enter your session code", "2 Get the DeskRally support client", "3 Approve screen sharing",
     ]);
   });
-  it("the code button is honest (Continue) and the code form comes before the download", () => {
+  it("docs/80 D5: a code from the link collapses step 1 to one line with Change, so the download leads", () => {
     const html = render({ download });
+    expect(headings(html)).toEqual([
+      "1 Your session code", "2 Get the DeskRally support client", "3 Approve screen sharing",
+    ]);
+    expect(html).toContain('data-testid="join-code-summary"');
+    expect(html).toContain('data-testid="join-change-code"');
+    expect(html).not.toContain('id="support-session-code"');
+  });
+  it("the code button is honest (Continue) and the code form comes before the download", () => {
+    const html = render({ download, code: undefined });
     expect(html).toMatch(/<button class="join__action" type="submit"[^>]*>Continue<\/button>/);
     expect(html).not.toContain("Join a support session");
-    expect(html.indexOf('id="support-session-code"')).toBeLessThan(html.indexOf('data-testid="join-download-link"'));
+    // Without a code the form is the way in, and nothing downloads until a code exists.
+    expect(html).toContain('id="support-session-code"');
+    expect(html).not.toContain('data-testid="join-download-link"');
   });
   it("step 2 is a focus target and, with a code, the highlighted next action", () => {
     const html = render({ download });
